@@ -50,10 +50,22 @@ impl FocusedWindowSnapshot {
         }
     }
 
-    pub(crate) fn is_kitty(&self) -> bool {
+    fn has_executable_name(&self, expected: &str) -> bool {
         // Launchers can override the window class; use the actual executable.
         std::fs::read_link(format!("/proc/{}/exe", self.pid))
-            .is_ok_and(|executable| executable.file_name().is_some_and(|name| name == "kitty"))
+            .is_ok_and(|executable| executable.file_name().is_some_and(|name| name == expected))
+    }
+
+    pub(crate) fn is_kitty(&self) -> bool {
+        self.has_executable_name("kitty")
+    }
+
+    pub(crate) fn is_antigravity(&self) -> bool {
+        self.has_executable_name("antigravity")
+    }
+
+    pub(crate) fn supports_agent_context(&self) -> bool {
+        self.is_kitty() || self.is_antigravity()
     }
 
     pub(crate) fn pid(&self) -> u32 {
@@ -65,6 +77,8 @@ impl FocusedWindowSnapshot {
             "focus=instant-messaging".into()
         } else if self.is_kitty() {
             format!("focus=kitty:{}", self.pid)
+        } else if self.is_antigravity() {
+            format!("focus=antigravity:{}", self.pid)
         } else {
             "focus=other".into()
         }
@@ -86,6 +100,12 @@ pub(crate) fn parse_control_hint(args: &[&str]) -> Result<Option<FocusedWindowSn
             class: "kitty".into(),
             initial_class: "kitty".into(),
             pid: pid.parse().context("focused Kitty PID is invalid")?,
+        }
+    } else if let Some(pid) = value.strip_prefix("antigravity:") {
+        FocusedWindowSnapshot {
+            class: "antigravity".into(),
+            initial_class: "antigravity".into(),
+            pid: pid.parse().context("focused Antigravity PID is invalid")?,
         }
     } else if value == "other" {
         FocusedWindowSnapshot {
@@ -200,6 +220,8 @@ mod tests {
         let process = TestProcess::new("kitty");
         for class in ["kitty", "org.omarchy.agent"] {
             let window = process.window(class);
+            assert!(window.is_kitty());
+            assert!(window.supports_agent_context());
             let hint = window.control_hint();
             assert_eq!(hint, format!("focus=kitty:{}", process.child.id()));
             let restored = parse_control_hint(&[&hint]).unwrap().unwrap();
@@ -209,20 +231,43 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_process_identity_survives_custom_classes_and_control_hints() {
+        let process = TestProcess::new("antigravity");
+        for class in ["antigravity", "Antigravity", "org.omarchy.agent"] {
+            let window = process.window(class);
+            assert!(window.is_antigravity());
+            assert!(window.supports_agent_context());
+            let hint = window.control_hint();
+            assert_eq!(hint, format!("focus=antigravity:{}", process.child.id()));
+            let restored = parse_control_hint(&[&hint]).unwrap().unwrap();
+            assert_eq!(restored.pid(), process.child.id());
+            assert!(restored.is_antigravity());
+            assert!(restored.supports_agent_context());
+            assert_eq!(restored.control_hint(), hint);
+        }
+    }
+
+    #[test]
     fn non_kitty_process_is_not_trusted_by_window_class() {
         let process = TestProcess::new("ghostty");
-        for class in ["kitty", "org.omarchy.agent"] {
-            assert_eq!(process.window(class).control_hint(), "focus=other");
+        for class in ["kitty", "antigravity", "org.omarchy.agent"] {
+            let window = process.window(class);
+            assert!(!window.supports_agent_context());
+            assert_eq!(window.control_hint(), "focus=other");
         }
-        let hint = format!("focus=kitty:{}", process.child.id());
-        let restored = parse_control_hint(&[&hint]).unwrap().unwrap();
-        assert_eq!(restored.control_hint(), "focus=other");
+        for prefix in ["kitty", "antigravity"] {
+            let hint = format!("focus={prefix}:{}", process.child.id());
+            let restored = parse_control_hint(&[&hint]).unwrap().unwrap();
+            assert!(!restored.supports_agent_context());
+            assert_eq!(restored.control_hint(), "focus=other");
+        }
     }
 
     #[test]
     fn missing_process_is_not_trusted_by_window_class() {
-        for class in ["kitty", "org.omarchy.agent"] {
+        for class in ["kitty", "antigravity", "org.omarchy.agent"] {
             let window = parse(&format!(r#"{{"class":"{class}","pid":{}}}"#, u32::MAX));
+            assert!(!window.supports_agent_context());
             assert_eq!(window.control_hint(), "focus=other");
         }
     }
@@ -246,6 +291,13 @@ mod tests {
         assert_eq!(kitty.class, "kitty");
         assert_eq!(kitty.pid(), 1234);
         assert!(parse_control_hint(&["focus=kitty:nope"]).is_err());
+
+        let antigravity = parse_control_hint(&["focus=antigravity:5678"])
+            .unwrap()
+            .expect("Antigravity hint");
+        assert_eq!(antigravity.class, "antigravity");
+        assert_eq!(antigravity.pid(), 5678);
+        assert!(parse_control_hint(&["focus=antigravity:nope"]).is_err());
     }
 
     #[test]

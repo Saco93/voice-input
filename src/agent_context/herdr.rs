@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    AgentKind, AgentSessionLocator, FocusedAgentSnapshot, executable_name,
+    AgentKind, AgentSessionLocator, FocusedAgentOrigin, FocusedAgentSnapshot, executable_name,
     process_environment_value,
 };
 
@@ -149,6 +149,7 @@ fn capture_from_socket(socket: &Path) -> Result<Option<FocusedAgentSnapshot>> {
     Ok(Some(FocusedAgentSnapshot {
         kind,
         pid,
+        origin: FocusedAgentOrigin::Terminal,
         herdr_session: Some(session),
     }))
 }

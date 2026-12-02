@@ -3,7 +3,7 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
@@ -245,9 +245,16 @@ impl AgentTerminologyCapture {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FocusedAgentOrigin {
+    Terminal,
+    AntigravityGui,
+}
+
 pub struct FocusedAgentSnapshot {
     kind: AgentKind,
     pid: u32,
+    origin: FocusedAgentOrigin,
     herdr_session: Option<herdr::SessionRef>,
 }
 
@@ -260,20 +267,28 @@ impl FocusedAgentSnapshot {
 pub fn capture_focused_agent(
     window: &FocusedWindowSnapshot,
 ) -> Result<Option<FocusedAgentSnapshot>> {
-    if !window.is_kitty() {
-        return Ok(None);
+    if window.is_kitty() {
+        return focused_kitty_agent(window.pid());
+    }
+    if window.is_antigravity() {
+        return focused_antigravity_gui_agent(window.pid());
     }
 
-    focused_kitty_agent(window.pid())
+    Ok(None)
 }
 
 pub fn resolve_focused_session(
     snapshot: FocusedAgentSnapshot,
 ) -> Result<Option<AgentSessionLocator>> {
-    let locator = match snapshot.kind {
-        AgentKind::Pi => resolve_pi_session(snapshot.pid)?,
-        AgentKind::Codex => resolve_codex_session(snapshot.pid)?,
-        AgentKind::Agy => resolve_agy_session(snapshot.pid, snapshot.herdr_session.as_ref())?,
+    let locator = match (snapshot.kind, snapshot.origin) {
+        (AgentKind::Pi, _) => resolve_pi_session(snapshot.pid)?,
+        (AgentKind::Codex, _) => resolve_codex_session(snapshot.pid)?,
+        (AgentKind::Agy, FocusedAgentOrigin::Terminal) => {
+            resolve_agy_cli_session(snapshot.pid, snapshot.herdr_session.as_ref())?
+        }
+        (AgentKind::Agy, FocusedAgentOrigin::AntigravityGui) => {
+            resolve_agy_gui_session(snapshot.pid)?
+        }
     };
     Ok(locator.filter(|locator| {
         snapshot
@@ -296,7 +311,7 @@ pub fn start_terminology_capture(
     window: FocusedWindowSnapshot,
     max_chars: usize,
 ) -> Result<Option<AgentTerminologyCapture>> {
-    if !window.is_kitty() {
+    if !window.supports_agent_context() {
         return Ok(None);
     }
     // Freeze both the focused agent session and its recent conversation turns
@@ -526,6 +541,7 @@ fn focused_agent_from_kitty_payload(payload: &Value) -> Result<Option<FocusedAge
         return Ok(Some(FocusedAgentSnapshot {
             kind: process.kind,
             pid: process.pid,
+            origin: FocusedAgentOrigin::Terminal,
             herdr_session: None,
         }));
     }
@@ -739,16 +755,136 @@ fn resolve_codex_session(pid: u32) -> Result<Option<AgentSessionLocator>> {
     }))
 }
 
-fn resolve_agy_session(
+fn focused_antigravity_gui_agent(window_pid: u32) -> Result<Option<FocusedAgentSnapshot>> {
+    let mut candidates = Vec::new();
+    for child_pid in direct_child_pids(window_pid)? {
+        let Ok(executable) = fs::read_link(format!("/proc/{child_pid}/exe")) else {
+            continue;
+        };
+        if executable.file_name().and_then(|name| name.to_str()) == Some("language_server") {
+            candidates.push(child_pid);
+        }
+    }
+    if candidates.len() != 1 {
+        return Ok(None);
+    }
+    Ok(Some(FocusedAgentSnapshot {
+        kind: AgentKind::Agy,
+        pid: candidates.remove(0),
+        origin: FocusedAgentOrigin::AntigravityGui,
+        herdr_session: None,
+    }))
+}
+
+fn direct_child_pids(parent_pid: u32) -> Result<Vec<u32>> {
+    let task_dir = PathBuf::from(format!("/proc/{parent_pid}/task"));
+    let entries = match fs::read_dir(&task_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to read threads for process {parent_pid}"));
+        }
+    };
+    let mut seen = HashSet::new();
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to iterate threads for process {parent_pid}")
+                });
+            }
+        };
+        let contents = match fs::read_to_string(entry.path().join("children")) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to read child processes for process {parent_pid}")
+                });
+            }
+        };
+        for token in contents.split_whitespace() {
+            if let Ok(pid) = token.parse::<u32>()
+                && pid > 0
+                && seen.insert(pid)
+            {
+                children.push(pid);
+            }
+        }
+    }
+    Ok(children)
+}
+
+fn resolve_agy_cli_session(
     pid: u32,
     herdr_session: Option<&herdr::SessionRef>,
 ) -> Result<Option<AgentSessionLocator>> {
-    let start_ticks = process_start_ticks(pid)?;
     let agy_home = process_environment_value(pid, "ANTIGRAVITY_APP_DATA_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|home| home.join(".gemini/antigravity-cli")))
         .ok_or_else(|| anyhow!("Antigravity data directory not found"))?;
+    resolve_agy_session_in_dir(pid, &agy_home, herdr_session)
+}
+
+fn resolve_agy_gui_session(pid: u32) -> Result<Option<AgentSessionLocator>> {
+    let env_override = process_environment_value(pid, "ANTIGRAVITY_APP_DATA_DIR");
+    let cmdline_args = process_cmdline_args(pid)?;
+    let arg_refs = cmdline_args.iter().map(String::as_str).collect::<Vec<_>>();
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("home directory not found"))?;
+    let Some(agy_home) = resolve_agy_gui_data_dir(env_override.as_deref(), &arg_refs, &home) else {
+        return Ok(None);
+    };
+    resolve_agy_session_in_dir(pid, &agy_home, None)
+}
+
+fn resolve_agy_gui_data_dir(
+    env_override: Option<&str>,
+    args: &[&str],
+    home: &Path,
+) -> Option<PathBuf> {
+    if let Some(dir) = env_override.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+
+    let mut app_data_dir: Option<&str> = None;
+    let mut args = args.iter().skip(1);
+    while let Some(&arg) = args.next() {
+        if arg == "--app_data_dir" {
+            let value = *args.next()?;
+            app_data_dir = Some(value);
+        } else if let Some(value) = arg.strip_prefix("--app_data_dir=") {
+            app_data_dir = Some(value);
+        }
+    }
+
+    let Some(value) = app_data_dir else {
+        return Some(home.join(".gemini/antigravity"));
+    };
+    if value.is_empty() {
+        return None;
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    let components = path.components().collect::<Vec<_>>();
+    match components.as_slice() {
+        [Component::Normal(name)] => Some(home.join(".gemini").join(name)),
+        _ => None,
+    }
+}
+
+fn resolve_agy_session_in_dir(
+    pid: u32,
+    agy_home: &Path,
+    herdr_session: Option<&herdr::SessionRef>,
+) -> Result<Option<AgentSessionLocator>> {
+    let start_ticks = process_start_ticks(pid)?;
     let Some(presence_root) =
         canonical_optional_dir(&agy_home.join("presence"), "Antigravity presence directory")?
     else {
@@ -1719,6 +1855,19 @@ fn process_environment_value(pid: u32, key: &str) -> Option<String> {
     })
 }
 
+fn process_cmdline_args(pid: u32) -> Result<Vec<String>> {
+    let bytes = fs::read(format!("/proc/{pid}/cmdline"))
+        .with_context(|| format!("failed to read command line for process {pid}"))?;
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let trimmed = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
+    Ok(trimmed
+        .split(|byte| *byte == 0)
+        .map(|arg| String::from_utf8_lossy(arg).to_string())
+        .collect())
+}
+
 fn runtime_dir() -> Result<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -1728,16 +1877,25 @@ fn runtime_dir() -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::{
+        env,
+        fs::File,
+        io::{Read, Write},
+        path::{Path, PathBuf},
+        process::{Child, Command, Stdio},
+        sync::atomic::AtomicBool,
+        time::Duration,
+    };
 
     use serde_json::json;
 
     use super::{
         AgentKind, AgentSessionLocator, AgentTerminologySnapshot, ConversationTurn,
         MAX_AUDIO3_TURN_CHARS, MAX_CONTEXT_TURNS, PiRegistry, build_snapshot,
-        current_pi_published_turns, extract_terminology, focused_kitty_agent_from_payload,
-        recent_codex_turns, sanitize_reference, snapshot_from_candidates,
-        start_terminology_capture, truncate_terminology,
+        capture_focused_agent, current_pi_published_turns, extract_terminology,
+        focused_kitty_agent_from_payload, load_source, recent_codex_turns,
+        resolve_agy_gui_data_dir, resolve_focused_session, sanitize_reference,
+        snapshot_from_candidates, start_terminology_capture, truncate_terminology,
     };
 
     #[test]
@@ -2146,6 +2304,341 @@ mod tests {
             assert_eq!(agent.kind, AgentKind::Agy);
             assert_eq!(agent.pid, 505);
         }
+    }
+
+    const AGY_GUI_TEST_ROLE: &str = "VOICE_INPUT_AGY_GUI_TEST_ROLE";
+    const AGY_GUI_LS_COUNT: &str = "VOICE_INPUT_AGY_GUI_LS_COUNT";
+    const AGY_GUI_LS_EXECUTABLE: &str = "VOICE_INPUT_AGY_GUI_LS_EXECUTABLE";
+    const AGY_GUI_APP_DATA_DIR: &str = "VOICE_INPUT_AGY_GUI_APP_DATA_DIR";
+    const AGY_GUI_LOCK_PATHS: &str = "VOICE_INPUT_AGY_GUI_LOCK_PATHS";
+
+    struct AntigravityGuiTestFixture {
+        child: Child,
+        _directory: tempfile::TempDir,
+    }
+
+    impl AntigravityGuiTestFixture {
+        fn spawn(ls_count: usize, app_data_dir: &Path, lock_paths: &[PathBuf]) -> Self {
+            let test_executable = env::current_exe().unwrap();
+            let directory = tempfile::tempdir_in(test_executable.parent().unwrap()).unwrap();
+            let antigravity_bin = directory.path().join("antigravity");
+            let ls_bin = directory.path().join("language_server");
+            // Hard links preserve distinct /proc/<pid>/exe names without
+            // opening an executable for writing while parallel tests spawn.
+            std::fs::hard_link(&test_executable, &antigravity_bin).unwrap();
+            std::fs::hard_link(&test_executable, &ls_bin).unwrap();
+
+            let lock_paths_env = lock_paths
+                .iter()
+                .map(|path| path.to_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            let mut child = Command::new(&antigravity_bin)
+                .args([
+                    "--exact",
+                    "agent_context::tests::antigravity_gui_test_child",
+                    "--nocapture",
+                ])
+                .env(AGY_GUI_TEST_ROLE, "antigravity")
+                .env(AGY_GUI_LS_COUNT, ls_count.to_string())
+                .env(AGY_GUI_LS_EXECUTABLE, &ls_bin)
+                .env(AGY_GUI_APP_DATA_DIR, app_data_dir)
+                .env(AGY_GUI_LOCK_PATHS, lock_paths_env)
+                .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+
+            let mut ready = [0; 6];
+            child
+                .stderr
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut ready)
+                .unwrap();
+            assert_eq!(&ready, b"ready\n");
+
+            Self {
+                child,
+                _directory: directory,
+            }
+        }
+
+        fn window(&self) -> crate::focused_window::FocusedWindowSnapshot {
+            serde_json::from_value(json!({
+                "class": "antigravity",
+                "initialClass": "antigravity",
+                "pid": self.child.id(),
+            }))
+            .unwrap()
+        }
+    }
+
+    impl Drop for AntigravityGuiTestFixture {
+        fn drop(&mut self) {
+            // Closing stdin lets the parent fixture kill and reap its child
+            // language_server processes cleanly before exiting.
+            drop(self.child.stdin.take());
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn antigravity_gui_test_child() {
+        let Some(role) = env::var_os(AGY_GUI_TEST_ROLE) else {
+            return;
+        };
+        if role == "language_server" {
+            let lock_paths = env::var(AGY_GUI_LOCK_PATHS).unwrap_or_default();
+            let _open_locks = lock_paths
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(|path| File::open(path).unwrap())
+                .collect::<Vec<_>>();
+            std::io::stderr().write_all(b"ready\n").unwrap();
+            let _ = std::io::stdin().read_exact(&mut [0]);
+            return;
+        }
+
+        assert_eq!(role, "antigravity");
+        let ls_count: usize = env::var(AGY_GUI_LS_COUNT).unwrap().parse().unwrap();
+        let ls_executable = env::var_os(AGY_GUI_LS_EXECUTABLE).unwrap();
+        let app_data_dir = env::var(AGY_GUI_APP_DATA_DIR).unwrap();
+        let lock_paths = env::var(AGY_GUI_LOCK_PATHS).unwrap_or_default();
+        let mut children = Vec::with_capacity(ls_count);
+        for _ in 0..ls_count {
+            let mut ls_child = Command::new(&ls_executable)
+                .args([
+                    "--exact",
+                    "--nocapture",
+                    "--",
+                    "agent_context::tests::antigravity_gui_test_child",
+                    "--app_data_dir",
+                    &app_data_dir,
+                ])
+                .env(AGY_GUI_TEST_ROLE, "language_server")
+                .env(AGY_GUI_LOCK_PATHS, &lock_paths)
+                .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut ready = [0; 6];
+            ls_child
+                .stderr
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut ready)
+                .unwrap();
+            assert_eq!(&ready, b"ready\n");
+            children.push(ls_child);
+        }
+
+        std::io::stderr().write_all(b"ready\n").unwrap();
+        let _ = std::io::stdin().read_exact(&mut [0]);
+
+        for mut ls_child in children {
+            let _ = ls_child.kill();
+            let _ = ls_child.wait();
+        }
+    }
+
+    #[test]
+    fn resolves_agy_gui_data_dir_from_env_cmdline_and_defaults() {
+        let home = Path::new("/home/test");
+        assert_eq!(
+            resolve_agy_gui_data_dir(None, &["language_server", "--standalone"], home),
+            Some(PathBuf::from("/home/test/.gemini/antigravity"))
+        );
+        assert_eq!(
+            resolve_agy_gui_data_dir(
+                None,
+                &["language_server", "--app_data_dir", "antigravity"],
+                home,
+            ),
+            Some(PathBuf::from("/home/test/.gemini/antigravity"))
+        );
+        assert_eq!(
+            resolve_agy_gui_data_dir(
+                None,
+                &["language_server", "--app_data_dir=antigravity"],
+                home,
+            ),
+            Some(PathBuf::from("/home/test/.gemini/antigravity"))
+        );
+        assert_eq!(
+            resolve_agy_gui_data_dir(
+                None,
+                &["language_server", "--app_data_dir", "antigravity-canary"],
+                home,
+            ),
+            Some(PathBuf::from("/home/test/.gemini/antigravity-canary"))
+        );
+        assert_eq!(
+            resolve_agy_gui_data_dir(
+                None,
+                &["language_server", "--app_data_dir", "/var/tmp/custom-agy"],
+                home,
+            ),
+            Some(PathBuf::from("/var/tmp/custom-agy"))
+        );
+        assert_eq!(
+            resolve_agy_gui_data_dir(
+                Some("/env/agy"),
+                &["language_server", "--app_data_dir", "antigravity"],
+                home,
+            ),
+            Some(PathBuf::from("/env/agy"))
+        );
+
+        for invalid in [
+            vec!["language_server", "--app_data_dir"],
+            vec!["language_server", "--app_data_dir="],
+            vec!["language_server", "--app_data_dir", ""],
+            vec!["language_server", "--app_data_dir=../escape"],
+            vec!["language_server", "--app_data_dir=nested/dir"],
+            vec!["language_server", "--app_data_dir=."],
+        ] {
+            assert_eq!(
+                resolve_agy_gui_data_dir(None, &invalid, home),
+                None,
+                "expected invalid cmdline to fail closed: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn captures_antigravity_gui_session_terminology_from_child_language_server() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let presence_dir = data_dir.path().join("presence");
+        let session_id = "8249ef30-f4d9-42ef-a866-8e57510ea2da";
+        let logs_dir = data_dir
+            .path()
+            .join("brain")
+            .join(session_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&presence_dir).unwrap();
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let lock_path = presence_dir.join(format!("{session_id}.lock"));
+        std::fs::write(&lock_path, "").unwrap();
+        std::fs::write(
+            logs_dir.join("transcript_full.jsonl"),
+            [
+                json!({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "content": "<USER_REQUEST>\nGuiUserTerm\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nIgnoredMeta\n</ADDITIONAL_METADATA>"
+                }),
+                json!({
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "GuiAssistantTerm"
+                }),
+            ]
+            .iter()
+            .map(|value| format!("{value}\n"))
+            .collect::<String>(),
+        )
+        .unwrap();
+
+        let fixture = AntigravityGuiTestFixture::spawn(1, data_dir.path(), &[lock_path]);
+        let window = fixture.window();
+
+        let focused = capture_focused_agent(&window).unwrap().unwrap();
+        assert_eq!(focused.agent(), AgentKind::Agy);
+
+        let capture = start_terminology_capture(window, 6_000).unwrap().unwrap();
+        let abort = AtomicBool::new(false);
+        let snapshot = capture
+            .wait_with_abort(&abort, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(snapshot.agent, AgentKind::Agy);
+        let terms = snapshot.select_for_refinement().terms;
+        assert!(terms.iter().any(|term| term == "GuiUserTerm"), "{terms:?}");
+        assert!(
+            terms.iter().any(|term| term == "GuiAssistantTerm"),
+            "{terms:?}"
+        );
+        assert!(!terms.iter().any(|term| term == "IgnoredMeta"), "{terms:?}");
+    }
+
+    #[test]
+    fn antigravity_gui_fails_closed_on_missing_or_ambiguous_language_server_or_locks() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let presence_dir = data_dir.path().join("presence");
+        std::fs::create_dir_all(&presence_dir).unwrap();
+        let lock_a = presence_dir.join("session-a.lock");
+        let lock_b = presence_dir.join("session-b.lock");
+        std::fs::write(&lock_a, "").unwrap();
+        std::fs::write(&lock_b, "").unwrap();
+        for session_id in ["session-a", "session-b"] {
+            let logs = data_dir
+                .path()
+                .join("brain")
+                .join(session_id)
+                .join(".system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(
+                logs.join("transcript_full.jsonl"),
+                format!(
+                    "{}\n",
+                    json!({
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "status": "DONE",
+                        "content": "<USER_REQUEST>\nAmbiguousTerm\n</USER_REQUEST>"
+                    })
+                ),
+            )
+            .unwrap();
+        }
+
+        let no_ls = AntigravityGuiTestFixture::spawn(0, data_dir.path(), &[]);
+        assert!(capture_focused_agent(&no_ls.window()).unwrap().is_none());
+
+        let two_ls =
+            AntigravityGuiTestFixture::spawn(2, data_dir.path(), std::slice::from_ref(&lock_a));
+        assert!(capture_focused_agent(&two_ls.window()).unwrap().is_none());
+
+        let ambiguous_locks =
+            AntigravityGuiTestFixture::spawn(1, data_dir.path(), &[lock_a, lock_b]);
+        let window = ambiguous_locks.window();
+        let focused = capture_focused_agent(&window).unwrap().unwrap();
+        assert_eq!(focused.agent(), AgentKind::Agy);
+        assert!(start_terminology_capture(window, 6_000).unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a local Antigravity GUI PID in VOICE_INPUT_TEST_ANTIGRAVITY_PID"]
+    fn live_antigravity_gui_context() {
+        let pid: u32 = env::var("VOICE_INPUT_TEST_ANTIGRAVITY_PID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let window: crate::focused_window::FocusedWindowSnapshot = serde_json::from_value(json!({
+            "class": "antigravity",
+            "initialClass": "antigravity",
+            "pid": pid,
+        }))
+        .unwrap();
+        let snapshot = capture_focused_agent(&window).unwrap().unwrap();
+        let locator = resolve_focused_session(snapshot).unwrap().unwrap();
+        let (agent, turns) = load_source(&locator).unwrap().unwrap();
+        assert!(!turns.is_empty());
+        eprintln!(
+            "live Antigravity GUI: agent={}, recent_turns={}",
+            agent.label(),
+            turns.len()
+        );
     }
 
     #[test]
