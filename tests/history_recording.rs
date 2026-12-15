@@ -3,7 +3,7 @@
 use std::{
     fs,
     io::{Read, Write},
-    net::Shutdown,
+    net::{Shutdown, TcpListener},
     os::unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -11,7 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
+use tungstenite::Message;
 
 const TEXT: &str = "完整保留：你好，世界。 café\n第二行包含 <b>原文</b> 与 \"引号\"。";
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -190,7 +191,7 @@ impl Daemon {
         fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    fn wait_for(&mut self, description: &str, condition: impl Fn(&Self) -> bool) {
+    fn wait_for(&mut self, description: &str, mut condition: impl FnMut(&Self) -> bool) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             assert!(
@@ -262,6 +263,175 @@ impl Drop for Daemon {
         if !self.terminate() {
             eprintln!("failed to reap isolated history-test daemon within timeout");
         }
+    }
+}
+
+#[test]
+fn legacy_three_stage_config_delivers_only_message_finals() {
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let forbidden = TcpListener::bind("127.0.0.1:0").unwrap();
+    forbidden.set_nonblocking(true).unwrap();
+    let http = forbidden.local_addr().unwrap();
+    fixture.script("opencc", "cat\n");
+    fs::write(fixture.path("allow-paste"), b"").unwrap();
+    fs::write(
+        fixture.path("config/voice-input/config.toml"),
+        format!(
+            r#"
+[audio]
+pre_roll_enabled = false
+[asr]
+provider = "alibaba-qwen-audio3"
+backend_command = "local-backend"
+fallback_to_local = true
+[asr.alibaba_audio3]
+model = "qwen-audio-3.0-asr-flash-streaming"
+endpoint_mode = "custom"
+endpoint = "ws://{}/inference"
+api_key = "loopback-only"
+recognition_preset = "long-form"
+semantic_punctuation_enabled = true
+vocabulary = [{{term = "Voice Input", weight = 5}}]
+native_endpoint = "http://{http}/native"
+native_final_pass_mode = "always"
+native_timeout_ms = 200
+[llm]
+enabled = true
+api_key = "loopback-only"
+model = "unused"
+api_base_url = "http://{http}/llm"
+timeout_ms = 200
+[ime]
+manage_fcitx5 = false
+force_ascii_before_output = false
+[output]
+pre_type_delay_ms = 0
+"#,
+            listener.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let mut daemon = fixture.spawn("message.log");
+    #[derive(PartialEq)]
+    enum Outcome {
+        Completed,
+        Silence,
+        Failed,
+    }
+    for outcome in [Outcome::Completed, Outcome::Silence, Outcome::Failed] {
+        daemon.start_recording();
+        let mut connection = None;
+        daemon.wait_for("Message connection", |_| {
+            connection = listener.accept().ok();
+            connection.is_some()
+        });
+        let (stream, _) = connection.unwrap();
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        let run: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(run["payload"]["model"], "qwen-audio-3.1-asr-flash-message");
+        let params = &run["payload"]["parameters"];
+        assert_eq!(params["intermediate_result_enabled"], true);
+        assert_eq!(params["disfluency_removal_enabled"], true);
+        assert_eq!(params["max_sentence_silence"], 1300);
+        assert_eq!(params["vocabulary"]["Voice Input"], 5);
+        assert!(params.get("semantic_punctuation_enabled").is_none());
+        let event = |name: &str, output: Value| {
+            Message::Text(
+                json!({
+                    "header": {"event": name, "task_id": run["header"]["task_id"]},
+                    "payload": {"output": output},
+                })
+                .to_string(),
+            )
+        };
+        ws.send(event("task-started", json!({}))).unwrap();
+        if outcome != Outcome::Silence {
+            ws.send(event(
+                "result-generated",
+                json!({"sentence": {
+                    "sentence_id": 1, "sentence_end": false, "text": "preview only"
+                }}),
+            ))
+            .unwrap();
+            daemon.wait_for("Message preview", |d| {
+                fs::read_to_string(&d.state)
+                    .unwrap_or_default()
+                    .contains("preview only")
+            });
+            assert!(!fixture.path("attempted.txt").exists());
+        }
+        thread::scope(|scope| {
+            let stop = scope.spawn(|| daemon.control("stop focus=instant-messaging"));
+            let mut pcm_bytes = 0;
+            loop {
+                match ws.read().unwrap() {
+                    Message::Binary(pcm) => pcm_bytes += pcm.len(),
+                    Message::Text(text) => {
+                        let finish: Value = serde_json::from_str(&text).unwrap();
+                        assert_eq!(finish["header"]["action"], "finish-task");
+                        break;
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+            assert!(pcm_bytes > 0);
+            if outcome != Outcome::Silence {
+                ws.send(event(
+                    "result-generated",
+                    json!({"sentence": {
+                        "sentence_id": 1, "sentence_end": true, "text": format!("{TEXT}。")
+                    }}),
+                ))
+                .unwrap();
+            }
+            if outcome == Outcome::Failed {
+                ws.send(Message::Text(
+                    json!({
+                        "header": {
+                            "event": "task-failed", "task_id": run["header"]["task_id"],
+                            "error_code": "InvalidParameter", "error_message": "private details"
+                        },
+                        "payload": {}
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+                let response = stop.join().unwrap();
+                assert!(response.starts_with("error:"), "{response}");
+                assert!(response.contains("ASR failed"), "{response}");
+                assert!(!response.contains("private details"));
+            } else {
+                ws.send(event("task-finished", json!({}))).unwrap();
+                assert_eq!(stop.join().unwrap(), "ok\n", "{}", daemon.logs());
+            }
+        });
+        let state: Value = serde_json::from_slice(&fs::read(&daemon.state).unwrap()).unwrap();
+        if outcome != Outcome::Failed {
+            assert_eq!(state["phase"], "idle");
+        }
+        if outcome == Outcome::Completed {
+            assert_eq!(state["refinement_status"], "disabled");
+            assert_eq!(state["raw_transcript"], format!("{TEXT}。"));
+            assert_eq!(
+                fs::read_to_string(fixture.path("attempted.txt")).unwrap(),
+                TEXT
+            );
+            fs::remove_file(fixture.path("attempted.txt")).unwrap();
+        } else {
+            assert!(!fixture.path("attempted.txt").exists());
+        }
+        let history: Vec<Value> = serde_json::from_slice(&fixture.history()).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["text"], TEXT);
+        assert!(!fixture.path("backend-calls").exists());
+        assert_eq!(
+            forbidden.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }
 

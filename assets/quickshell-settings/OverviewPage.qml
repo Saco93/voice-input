@@ -18,7 +18,7 @@ SettingsPage {
         case "local-cli":
             return root.theme.tr("Local CLI");
         case "alibaba-qwen-audio3":
-            return root.theme.tr("Qwen-Audio-3");
+            return root.theme.tr("Qwen-Audio Message");
         default:
             return root.theme.tr("Unknown provider");
         }
@@ -89,8 +89,8 @@ SettingsPage {
             SummaryCard {
                 theme: root.theme
                 title: "Refinement"
-                summary: root.controller.value("llm.enabled", false) ? "Enabled" : "Disabled"
-                detail: root.controller.value("llm.model", "").length > 0 ? "Model: " + root.controller.value("llm.model", "") : "Model: provider default"
+                summary: root.controller.audio3MessageMode ? "Message built-in refinement" : (root.controller.value("llm.enabled", false) ? "Enabled" : "Disabled")
+                detail: root.controller.audio3MessageMode ? "Included in Message recognition; no separate LLM." : (root.controller.value("llm.model", "").length > 0 ? "Model: " + root.controller.value("llm.model", "") : "Model: provider default")
                 onActivated: root.navigateRequested("Refinement")
             }
 

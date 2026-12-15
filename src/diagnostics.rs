@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::{
-    config::{AsrProvider, Audio3EndpointMode, Audio3Region, Config, NativeFinalPassMode},
+    config::{AsrProvider, Audio3EndpointMode, Audio3Region, Config},
     state::{Phase, Snapshot},
 };
 
@@ -15,6 +15,26 @@ pub struct Diagnostics {
     #[serde(default = "schema_version")]
     pub schema_version: u32,
     pub session: Option<SessionDiagnostics>,
+}
+
+// Schema 5 also reads diagnostics from versions that supported a native pass.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum NativeFinalPassMode {
+    #[default]
+    StreamingOnly,
+    Adaptive,
+    Always,
+}
+
+impl NativeFinalPassMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::StreamingOnly => "streaming-only",
+            Self::Adaptive => "adaptive",
+            Self::Always => "always",
+        }
+    }
 }
 
 impl Diagnostics {
@@ -39,30 +59,6 @@ impl Diagnostics {
 
     /// Applies a session-local update only when it still belongs to the active
     /// diagnostics record. This is the boundary used by asynchronous workers.
-    pub(crate) fn configure_audio3_native_final_pass(
-        &mut self,
-        session_id: u64,
-        mode: NativeFinalPassMode,
-    ) -> bool {
-        self.update_session(session_id, |session| {
-            session.final_pass.configured_mode = Some(mode);
-            match mode {
-                NativeFinalPassMode::StreamingOnly => {
-                    session.final_pass.kind = FinalPassKind::None;
-                    session.final_pass.status = StageStatus::Inactive;
-                    session.final_pass.decision = FinalPassDecision::Skipped;
-                    session.final_pass.reason = Some(FinalPassReason::StreamingOnly);
-                }
-                NativeFinalPassMode::Adaptive | NativeFinalPassMode::Always => {
-                    session.final_pass.kind = FinalPassKind::QwenAudio3Native;
-                    session.final_pass.status = StageStatus::Pending;
-                    session.final_pass.decision = FinalPassDecision::Pending;
-                    session.final_pass.reason = None;
-                }
-            }
-        })
-    }
-
     pub(crate) fn update_session(
         &mut self,
         session_id: u64,
@@ -864,25 +860,18 @@ pub struct SafeConfigSummary {
 
 impl SafeConfigSummary {
     fn from_config(config: &Config) -> Self {
-        let final_pass_enabled = match config.asr.provider {
-            AsrProvider::LocalCli => false,
-            AsrProvider::AlibabaQwenAudio3 => {
-                config.asr.alibaba_audio3.native_final_pass_mode
-                    != NativeFinalPassMode::StreamingOnly
-            }
-        };
         let recognition = config.asr.alibaba_audio3.effective_recognition_controls();
         Self {
             provider: config.asr.provider.into(),
-            final_pass_enabled,
-            fallback_enabled: config.asr.fallback_to_local,
+            final_pass_enabled: false,
+            fallback_enabled: false,
             endpoint_mode: config.asr.alibaba_audio3.endpoint_mode,
             region: config.asr.alibaba_audio3.region,
-            audio3_native_final_pass_mode: config.asr.alibaba_audio3.native_final_pass_mode,
+            audio3_native_final_pass_mode: NativeFinalPassMode::StreamingOnly,
             audio3_language_hints_enabled: config.asr.alibaba_audio3.language_hints_enabled,
             audio3_heartbeat_enabled: config.asr.alibaba_audio3.heartbeat_enabled,
             audio3_max_sentence_silence_ms: recognition.max_sentence_silence_ms,
-            audio3_semantic_punctuation_enabled: recognition.semantic_punctuation_enabled,
+            audio3_semantic_punctuation_enabled: false,
             audio3_vocabulary_count: config.asr.alibaba_audio3.vocabulary.len(),
         }
     }
@@ -1423,21 +1412,16 @@ mod tests {
     fn audio3_mode_and_safe_controls_are_serialized_without_private_values() {
         const TERM: &str = "private-diagnostics-vocabulary-sentinel";
         const STREAMING_ENDPOINT: &str = "wss://private-streaming-host.invalid/private-path";
-        const NATIVE_ENDPOINT: &str = "https://private-native-host.invalid/private-path";
         let mut config = Config::default();
         config.asr.provider = AsrProvider::AlibabaQwenAudio3;
         config.asr.alibaba_audio3.endpoint_mode = Audio3EndpointMode::Custom;
         config.asr.alibaba_audio3.region = Audio3Region::Singapore;
         config.asr.alibaba_audio3.endpoint = STREAMING_ENDPOINT.into();
-        config.asr.alibaba_audio3.native_endpoint = NATIVE_ENDPOINT.into();
-        config.asr.alibaba_audio3.native_final_pass_mode = NativeFinalPassMode::Adaptive;
         config.asr.alibaba_audio3.language_hints_enabled = true;
         config.asr.alibaba_audio3.heartbeat_enabled = true;
         config.asr.alibaba_audio3.recognition_preset =
             crate::config::Audio3RecognitionPreset::LongForm;
         config.asr.alibaba_audio3.max_sentence_silence_ms = 333;
-        config.asr.alibaba_audio3.semantic_punctuation_enabled = false;
-        config.asr.alibaba_audio3.multi_threshold_mode_enabled = true;
         config.asr.alibaba_audio3.speech_noise_threshold = Some(0.75);
         config.asr.alibaba_audio3.vocabulary = vec![crate::config::Audio3VocabularyTerm {
             term: TERM.into(),
@@ -1449,20 +1433,19 @@ mod tests {
         assert_eq!(json["schema_version"], 5);
         assert_eq!(json["config"]["endpoint_mode"], "custom");
         assert_eq!(json["config"]["region"], "singapore");
-        assert_eq!(json["config"]["audio3_native_final_pass_mode"], "adaptive");
+        assert_eq!(
+            json["config"]["audio3_native_final_pass_mode"],
+            "streaming-only"
+        );
+        assert_eq!(json["config"]["final_pass_enabled"], false);
+        assert_eq!(json["config"]["fallback_enabled"], false);
         assert_eq!(json["config"]["audio3_language_hints_enabled"], true);
         assert_eq!(json["config"]["audio3_heartbeat_enabled"], true);
         assert_eq!(json["config"]["audio3_max_sentence_silence_ms"], 1_300);
-        assert_eq!(json["config"]["audio3_semantic_punctuation_enabled"], true);
+        assert_eq!(json["config"]["audio3_semantic_punctuation_enabled"], false);
         assert_eq!(json["config"]["audio3_vocabulary_count"], 1);
         let encoded = json.to_string();
-        for forbidden in [
-            TERM,
-            STREAMING_ENDPOINT,
-            NATIVE_ENDPOINT,
-            "private-streaming-host",
-            "private-native-host",
-        ] {
+        for forbidden in [TERM, STREAMING_ENDPOINT, "private-streaming-host"] {
             assert!(!encoded.contains(forbidden));
             assert!(!payload.format_text().contains(forbidden));
         }
@@ -1471,26 +1454,16 @@ mod tests {
         assert_eq!(json["config"].as_object().unwrap().len(), 11);
 
         let mut diagnostics = Diagnostics::inactive();
-        diagnostics.start_session(
-            23,
-            Provider::AlibabaQwenAudio3,
-            FinalPassKind::QwenAudio3Native,
-            true,
-        );
-        assert!(diagnostics.configure_audio3_native_final_pass(23, NativeFinalPassMode::Adaptive));
-        diagnostics.update_session(23, |session| {
-            session.final_pass.decision = FinalPassDecision::Invoked;
-            session.final_pass.reason = Some(FinalPassReason::MissingCompletion);
-        });
+        diagnostics.start_session(23, Provider::AlibabaQwenAudio3, FinalPassKind::None, false);
         let session = diagnostics.session.unwrap();
         assert_eq!(
             session.final_pass.configured_mode,
-            Some(NativeFinalPassMode::Adaptive)
+            Some(NativeFinalPassMode::StreamingOnly)
         );
-        assert_eq!(session.final_pass.decision, FinalPassDecision::Invoked);
+        assert_eq!(session.final_pass.decision, FinalPassDecision::Skipped);
         assert_eq!(
             session.final_pass.reason,
-            Some(FinalPassReason::MissingCompletion)
+            Some(FinalPassReason::StreamingOnly)
         );
     }
 

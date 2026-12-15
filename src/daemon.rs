@@ -18,11 +18,8 @@ use std::{
 
 use crate::{
     agent_context, backend,
-    config::{AsrProvider, Config, HudConfig, HudPosition, NativeFinalPassMode},
-    diagnostics::{
-        FailureKind, FinalPassDecision, FinalPassKind, FinalPassReason, OverallOutcome,
-        SelectedResult, StageStatus,
-    },
+    config::{AsrProvider, Config, HudConfig, HudPosition},
+    diagnostics::{FailureKind, FinalPassKind, OverallOutcome, SelectedResult, StageStatus},
     focused_window::{self, RefinementCategory},
     history, llm, output, paths,
     state::{Phase, Snapshot, StateHandle},
@@ -45,219 +42,15 @@ const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
 // in-flight partial pass and once for the final pass. Keep the client wait
 // bounded without rejecting that supported configuration.
 const CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_hours(3);
-pub(crate) const ADAPTIVE_NATIVE_DURATION_MS: u64 = 30_000;
-
-fn native_final_pass_configured(config: &Config) -> bool {
-    config.asr.provider == AsrProvider::AlibabaQwenAudio3
-        && config.asr.alibaba_audio3.native_final_pass_mode != NativeFinalPassMode::StreamingOnly
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CandidateState {
-    Usable,
-    Empty,
-    Failed,
-    /// A usable realtime result whose worker also reported a failure.
-    Degraded,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResultDecision {
-    Selected(SelectedResult),
-    FallbackNeeded,
-    AuthoritativeEmpty,
-    Failed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NativeFinalPassPolicyInput {
-    mode: NativeFinalPassMode,
-    cancelled: bool,
-    has_audio: bool,
-    streaming: CandidateState,
-    worker_interrupted: bool,
-    overloaded: bool,
-    saw_finished: bool,
-    session_context_sent: bool,
-    captured_duration_ms: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NativeFinalPassPolicyDecision {
-    invoke: bool,
-    reason: FinalPassReason,
-}
-
-struct NativeFinalPassInvocation {
-    state: Option<CandidateState>,
-    text: Option<String>,
-    error: Option<anyhow::Error>,
-}
-
-/// Text-free adaptive policy. Only bounded state crosses this boundary.
-fn decide_native_final_pass(input: NativeFinalPassPolicyInput) -> NativeFinalPassPolicyDecision {
-    let skip = |reason| NativeFinalPassPolicyDecision {
-        invoke: false,
-        reason,
-    };
-    let invoke = |reason| NativeFinalPassPolicyDecision {
-        invoke: true,
-        reason,
-    };
-
-    if input.cancelled {
-        return skip(FinalPassReason::Cancelled);
-    }
-    if !input.has_audio {
-        return skip(FinalPassReason::NoAudio);
-    }
-    match input.mode {
-        NativeFinalPassMode::StreamingOnly => return skip(FinalPassReason::StreamingOnly),
-        NativeFinalPassMode::Always => return invoke(FinalPassReason::Always),
-        NativeFinalPassMode::Adaptive => {}
-    }
-    if input.overloaded {
-        invoke(FinalPassReason::Overloaded)
-    } else if input.worker_interrupted {
-        invoke(FinalPassReason::Interrupted)
-    } else if input.streaming == CandidateState::Empty {
-        invoke(FinalPassReason::Empty)
-    } else if matches!(
-        input.streaming,
-        CandidateState::Failed | CandidateState::Degraded
-    ) {
-        invoke(FinalPassReason::Degraded)
-    } else if !input.saw_finished {
-        invoke(FinalPassReason::MissingCompletion)
-    } else if input.captured_duration_ms >= ADAPTIVE_NATIVE_DURATION_MS
-        && !input.session_context_sent
-    {
-        invoke(FinalPassReason::Duration)
-    } else {
-        skip(FinalPassReason::HealthyStream)
-    }
-}
-
-/// Executes the optional native pass while keeping invocation injectable.
-/// A suppressed policy never invokes the closure or starts a provider request.
-fn execute_native_final_pass(
-    should_invoke: bool,
-    invoke: impl FnOnce() -> Result<Option<String>>,
-) -> NativeFinalPassInvocation {
-    if !should_invoke {
-        return NativeFinalPassInvocation {
-            state: None,
-            text: None,
-            error: None,
-        };
-    }
-
-    match invoke() {
-        Ok(Some(text)) if !text.trim().is_empty() => NativeFinalPassInvocation {
-            state: Some(CandidateState::Usable),
-            text: Some(text),
-            error: None,
-        },
-        Ok(_) => NativeFinalPassInvocation {
-            state: Some(CandidateState::Empty),
-            text: None,
-            error: None,
-        },
-        Err(error) => NativeFinalPassInvocation {
-            state: Some(CandidateState::Failed),
-            text: None,
-            error: Some(error),
-        },
-    }
-}
-
-fn captured_audio_duration_ms(sample_count: usize, sample_rate: u32) -> u64 {
-    if sample_rate == 0 {
-        return u64::MAX;
-    }
-    (sample_count as u128)
-        .saturating_mul(1_000)
-        .checked_div(u128::from(sample_rate))
-        .unwrap_or(u128::from(u64::MAX))
-        .min(u128::from(u64::MAX)) as u64
-}
-
-/// Text-free result policy. Transcript values stay in the caller and only
-/// candidate states cross this boundary.
-fn decide_result_source(
-    provider: AsrProvider,
-    native_final: Option<CandidateState>,
-    streaming: CandidateState,
-    fallback_enabled: bool,
-    overloaded: bool,
-) -> ResultDecision {
-    if provider == AsrProvider::LocalCli {
-        return match streaming {
-            CandidateState::Usable | CandidateState::Degraded => {
-                ResultDecision::Selected(SelectedResult::LocalPrimary)
-            }
-            CandidateState::Empty => ResultDecision::AuthoritativeEmpty,
-            CandidateState::Failed => ResultDecision::Failed,
-        };
-    }
-
-    let streaming_usable =
-        !overloaded && matches!(streaming, CandidateState::Usable | CandidateState::Degraded);
-    if let Some(final_state) = native_final {
-        return match final_state {
-            CandidateState::Usable | CandidateState::Degraded => {
-                ResultDecision::Selected(SelectedResult::QwenAudio3Native)
-            }
-            CandidateState::Empty => {
-                if streaming_usable {
-                    ResultDecision::Selected(SelectedResult::Streaming)
-                } else {
-                    ResultDecision::AuthoritativeEmpty
-                }
-            }
-            CandidateState::Failed => {
-                if streaming_usable {
-                    ResultDecision::Selected(SelectedResult::Streaming)
-                } else if fallback_enabled {
-                    ResultDecision::FallbackNeeded
-                } else {
-                    ResultDecision::Failed
-                }
-            }
-        };
-    }
-
-    if streaming_usable {
-        ResultDecision::Selected(SelectedResult::Streaming)
-    } else if fallback_enabled {
-        ResultDecision::FallbackNeeded
-    } else {
-        ResultDecision::Failed
-    }
-}
-
-fn final_pass_kind(config: &Config) -> FinalPassKind {
-    if native_final_pass_configured(config) {
-        FinalPassKind::QwenAudio3Native
-    } else {
-        FinalPassKind::None
-    }
-}
 
 fn diagnostics_for_session(config: &Config, session_id: u64) -> crate::diagnostics::Diagnostics {
     let mut diagnostics = crate::diagnostics::Diagnostics::inactive();
     diagnostics.start_session(
         session_id,
         config.asr.provider.into(),
-        final_pass_kind(config),
-        config.asr.fallback_to_local,
+        FinalPassKind::None,
+        false,
     );
-    if config.asr.provider == AsrProvider::AlibabaQwenAudio3 {
-        diagnostics.configure_audio3_native_final_pass(
-            session_id,
-            config.asr.alibaba_audio3.native_final_pass_mode,
-        );
-    }
     diagnostics
 }
 
@@ -725,13 +518,13 @@ fn update_after_capture_shutdown<T>(
     update()
 }
 
-fn should_capture_focused_window(cancel: bool, llm_enabled: bool) -> bool {
-    !cancel && llm_enabled
+fn should_capture_focused_window(cancel: bool, needs_destination: bool) -> bool {
+    !cancel && needs_destination
 }
 
 fn should_build_agent_terminology(config: &Config) -> bool {
     config.llm.agent_context_enabled
-        && (config.llm.enabled || config.asr.provider == AsrProvider::AlibabaQwenAudio3)
+        && (config.llm_refinement_enabled() || config.asr.uses_message())
 }
 
 #[derive(Default)]
@@ -745,7 +538,10 @@ fn capture_refinement_context_at_stop(
     cancel: bool,
     focused_window_hint: Option<focused_window::FocusedWindowSnapshot>,
 ) -> StopRefinementContext {
-    if !should_capture_focused_window(cancel, config.llm.enabled) {
+    if !should_capture_focused_window(
+        cancel,
+        config.llm_refinement_enabled() || config.asr.uses_message(),
+    ) {
         return StopRefinementContext::default();
     }
 
@@ -760,6 +556,12 @@ fn capture_refinement_context_at_stop(
         }
     };
     let category = window.refinement_category();
+    if config.asr.uses_message() {
+        return StopRefinementContext {
+            category,
+            agent: None,
+        };
+    }
     if category != RefinementCategory::Default {
         eprintln!(
             "voice-input refinement context: captured {} destination at stop",
@@ -792,6 +594,21 @@ fn capture_refinement_context_at_stop(
     StopRefinementContext {
         category,
         agent: Some(agent),
+    }
+}
+
+fn normalize_message_text(
+    text: &str,
+    category: RefinementCategory,
+    reference: Option<&agent_context::AgentTerminologySnapshot>,
+) -> String {
+    let mut formatted = llm::normalize_refined_output(category, text);
+    if formatted.is_empty() {
+        formatted = text.to_owned();
+    }
+    match reference {
+        Some(snapshot) => snapshot.normalize_technical_terms(&formatted),
+        None => formatted,
     }
 }
 
@@ -986,7 +803,7 @@ impl Daemon {
             AsrProvider::LocalCli => None,
         };
         if remote_api_key.is_some_and(|api_key| api_key.trim().is_empty()) {
-            bail!("Alibaba streaming ASR requires an API key");
+            bail!("Qwen-Audio Message requires an API key");
         }
 
         let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
@@ -1035,7 +852,10 @@ impl Daemon {
         let asr_started_at = Instant::now();
         let output_target_hint =
             output_target_hint_override.or_else(|| output::detect_output_target_hint().ok());
-        let asr_packetizer = (self.config.asr.provider == AsrProvider::AlibabaQwenAudio3)
+        let asr_packetizer = self
+            .config
+            .asr
+            .uses_message()
             .then(|| Arc::new(Mutex::new(AsrPacketizer::default())));
         let waveform_analyzer = Arc::new(Mutex::new(WaveformAnalyzer::new(
             self.config.audio.sample_rate,
@@ -1295,6 +1115,7 @@ impl Daemon {
             return Ok(());
         };
         let session_id = session.session_id;
+        let message_mode = self.config.asr.uses_message();
         let finalization_started = Instant::now();
         *session
             .finalization_started_at
@@ -1312,8 +1133,8 @@ impl Daemon {
             capture_refinement_context_at_stop(&self.config, cancel, focused_window_hint);
         // PipeWire capture runs ahead of this control thread. Keep accepting a
         // short post-key interval so samples already buffered in the audio
-        // stack, including a final syllable, reach both full-audio and realtime
-        // ASR before Stop. The displayed duration still ends at the key press.
+        // stack, including a final syllable, reach ASR before Stop. The displayed
+        // duration still ends at the key press.
         if let Some(remaining) = capture_drain_deadline
             .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
         {
@@ -1356,9 +1177,8 @@ impl Daemon {
             && backend_handle.is_finished()
             && !cancel
         {
-            // A realtime worker must remain alive until stop. Preserve local
-            // audio even when it exits between the final capture packet and
-            // the event-pump update that would otherwise mark degradation.
+            // A Message worker must remain alive until stop. Reject an early
+            // exit even if it races the final capture packet or event update.
             realtime_overloaded = true;
             realtime_overloaded_flag.store(true, Ordering::SeqCst);
         }
@@ -1366,9 +1186,8 @@ impl Daemon {
             // Speech/transcript events can trail the final PCM packet slightly.
             // Give the event pump a brief chance to observe them. If the server
             // still has not acknowledged speech, continue finalization instead
-            // of discarding captured audio: session.finish/manual commit may
-            // produce a late result, and full-audio recovery can still decode a
-            // real utterance from a stream whose first VAD event was lost.
+            // of discarding captured audio: finish-task may produce a late
+            // final result even when no earlier speech event was observed.
             if !realtime_overloaded {
                 let deadline = Instant::now() + Duration::from_millis(SPEECH_EVENT_GRACE_MS);
                 while !session.speech_detected.load(Ordering::SeqCst)
@@ -1457,23 +1276,10 @@ impl Daemon {
                             return Err(error);
                         }
                     };
-                    let decision = decide_result_source(
-                        AsrProvider::LocalCli,
-                        None,
-                        if text.trim().is_empty() {
-                            CandidateState::Empty
-                        } else {
-                            CandidateState::Usable
-                        },
-                        false,
-                        false,
-                    );
-                    let selected = match decision {
-                        ResultDecision::Selected(selected) => selected,
-                        ResultDecision::AuthoritativeEmpty => SelectedResult::None,
-                        ResultDecision::FallbackNeeded | ResultDecision::Failed => {
-                            unreachable!("local primary policy cannot request fallback")
-                        }
+                    let selected = if text.trim().is_empty() {
+                        SelectedResult::None
+                    } else {
+                        SelectedResult::LocalPrimary
                     };
                     (text, selected)
                 }
@@ -1498,17 +1304,19 @@ impl Daemon {
                 if cancel || realtime_overloaded {
                     abort_flag.store(true, Ordering::SeqCst);
                 } else {
-                    if let Some(packet) = final_asr_packet {
-                        let _ = control_tx.send(backend::AsrControl::append_pcm16(packet));
+                    if let Some(packet) = final_asr_packet
+                        && control_tx
+                            .send(backend::AsrControl::append_pcm16(packet))
+                            .is_err()
+                    {
+                        realtime_overloaded = true;
                     }
-                    let _ = control_tx.send(backend::AsrControl::Finish);
+                    if control_tx.send(backend::AsrControl::Finish).is_err() {
+                        realtime_overloaded = true;
+                    }
                 }
                 let backend_result = join_session_handle(backend_handle, "realtime ASR worker");
                 let event_result = join_value_handle(event_handle, "realtime ASR event pump");
-                let worker_interrupted = backend_result.is_err() || event_result.is_err();
-                let saw_finished = event_result
-                    .as_ref()
-                    .is_ok_and(|outcome| outcome.saw_finished);
                 realtime_overloaded |= realtime_overloaded_flag.load(Ordering::SeqCst);
 
                 if cancel {
@@ -1519,10 +1327,6 @@ impl Daemon {
                         .map(classify_failure);
                     let _ = self.state.update(|snapshot| {
                         snapshot.diagnostics.update_session(session_id, |session| {
-                            if self.config.asr.provider == AsrProvider::AlibabaQwenAudio3 {
-                                session.final_pass.decision = FinalPassDecision::Skipped;
-                                session.final_pass.reason = Some(FinalPassReason::Cancelled);
-                            }
                             if session.streaming.status != StageStatus::Failed {
                                 if let Some(failure_kind) = join_failure_kind {
                                     session.streaming.status = StageStatus::Failed;
@@ -1538,255 +1342,57 @@ impl Daemon {
                     });
                     (String::new(), SelectedResult::None)
                 } else if audio.is_empty() {
-                    let _ = self.state.update(|snapshot| {
-                        snapshot.diagnostics.update_session(session_id, |session| {
-                            if self.config.asr.provider == AsrProvider::AlibabaQwenAudio3 {
-                                session.final_pass.decision = FinalPassDecision::Skipped;
-                                session.final_pass.reason = Some(FinalPassReason::NoAudio);
-                            }
-                        });
-                    });
                     (String::new(), SelectedResult::None)
                 } else {
-                    let session_context_sent = event_result
-                        .as_ref()
-                        .is_ok_and(|outcome| outcome.session_context_sent);
-                    let (streaming_state, remote_transcript, stream_error) = if realtime_overloaded
-                    {
-                        let _ = self.state.update(|snapshot| {
-                            snapshot.tooltip = "Recovering complete audio…".into();
-                        });
-                        (
-                            CandidateState::Failed,
-                            None,
-                            Some(anyhow!("realtime audio delivery overloaded")),
-                        )
-                    } else {
-                        match (backend_result, event_result) {
-                            (Ok(()), Ok(outcome))
-                                if outcome
-                                    .transcript
-                                    .as_ref()
-                                    .is_some_and(|text| !text.trim().is_empty()) =>
-                            {
-                                let text = outcome.transcript.expect("checked transcript");
-                                (
-                                    CandidateState::Usable,
-                                    Some(backend::apply_script_conversion(
-                                        self.config.asr.language,
-                                        &text,
-                                    )?),
-                                    None,
-                                )
-                            }
-                            (Ok(()), Ok(_)) => (CandidateState::Empty, None, None),
-                            (Err(error), Ok(outcome))
-                                if outcome
-                                    .transcript
-                                    .as_ref()
-                                    .is_some_and(|text| !text.trim().is_empty()) =>
-                            {
-                                let text = outcome.transcript.expect("checked transcript");
-                                (
-                                    CandidateState::Degraded,
-                                    Some(backend::apply_script_conversion(
-                                        self.config.asr.language,
-                                        &text,
-                                    )?),
-                                    Some(error),
-                                )
-                            }
-                            (Err(error), Ok(_)) | (Ok(()), Err(error)) => {
-                                (CandidateState::Failed, None, Some(error))
-                            }
-                            (Err(error), Err(_)) => (CandidateState::Failed, None, Some(error)),
-                        }
-                    };
-                    let streaming_failure_kind = stream_error.as_ref().map(classify_failure);
+                    let result = complete_message_transcription(
+                        backend_result,
+                        event_result,
+                        realtime_overloaded,
+                    )
+                    .and_then(|text| {
+                        text.map(|text| {
+                            backend::apply_script_conversion(self.config.asr.language, &text)
+                                .map_err(|error| classify_failure(&error))
+                        })
+                        .transpose()
+                    });
                     let _ = self.state.update(|snapshot| {
                         snapshot.diagnostics.update_session(session_id, |session| {
-                            let preserve_implicit_degradation = streaming_state
-                                == CandidateState::Usable
-                                && session.streaming.status == StageStatus::Degraded;
-                            if !preserve_implicit_degradation {
-                                session.streaming.status = match streaming_state {
-                                    CandidateState::Usable => StageStatus::Completed,
-                                    CandidateState::Degraded => StageStatus::Degraded,
-                                    CandidateState::Empty => StageStatus::Empty,
-                                    CandidateState::Failed => StageStatus::Failed,
-                                };
-                            }
-                            if !preserve_implicit_degradation {
-                                session.streaming.failure_kind = if realtime_overloaded {
-                                    session
-                                        .streaming
-                                        .failure_kind
-                                        .or(Some(FailureKind::Overloaded))
-                                } else {
-                                    streaming_failure_kind
-                                };
+                            match &result {
+                                Ok(Some(text)) if !text.trim().is_empty() => {
+                                    session.streaming.status = StageStatus::Completed;
+                                    session.streaming.failure_kind = None;
+                                }
+                                Ok(_) => {
+                                    session.streaming.status = StageStatus::Empty;
+                                    session.streaming.failure_kind = None;
+                                }
+                                Err(kind) => {
+                                    session.streaming.status = StageStatus::Failed;
+                                    // Preserve the event pump's bounded provider failure
+                                    // or the capture queue's overload classification.
+                                    session.streaming.failure_kind.get_or_insert(*kind);
+                                }
                             }
                             session.streaming.finalize_latency_ms =
                                 Some(elapsed_ms(finalization_started));
                         });
                     });
-
-                    let native_final_policy =
-                        decide_native_final_pass(NativeFinalPassPolicyInput {
-                            mode: self.config.asr.alibaba_audio3.native_final_pass_mode,
-                            cancelled: false,
-                            has_audio: true,
-                            streaming: streaming_state,
-                            worker_interrupted,
-                            overloaded: realtime_overloaded,
-                            saw_finished,
-                            session_context_sent,
-                            captured_duration_ms: captured_audio_duration_ms(
-                                audio.len(),
-                                self.config.audio.sample_rate,
-                            ),
-                        });
-                    // The policy record is diagnostics-only and must not alter
-                    // request or capture behavior if persistence is unavailable.
-                    let _ = self.state.update(|snapshot| {
-                        snapshot.diagnostics.update_session(session_id, |session| {
-                            session.final_pass.decision = if native_final_policy.invoke {
-                                FinalPassDecision::Invoked
-                            } else {
-                                FinalPassDecision::Skipped
-                            };
-                            session.final_pass.reason = Some(native_final_policy.reason);
-                            if !native_final_policy.invoke
-                                && session.final_pass.status == StageStatus::Pending
-                            {
-                                session.final_pass.status = StageStatus::Skipped;
-                            }
-                        });
-                    });
-
-                    let full_audio_started_at = if native_final_policy.invoke {
-                        // This runtime/UI transition is required: do not start a
-                        // potentially billable request unless it was persisted.
-                        self.state.update(|snapshot| {
-                            snapshot.phase = Phase::Transcribing;
-                            snapshot.class = "transcribing".into();
-                            snapshot.icon = "󰔟".into();
-                            snapshot.tooltip = "Retranscribing full audio…".into();
-                            snapshot.bars = PROCESSING_WAVEFORM;
-                            snapshot.diagnostics.update_session(session_id, |session| {
-                                session.final_pass.status = StageStatus::InProgress;
-                                session.final_pass.failure_kind = None;
-                            });
-                        })?;
-                        Some(Instant::now())
-                    } else {
-                        None
-                    };
-                    let invocation = execute_native_final_pass(native_final_policy.invoke, || {
-                        let context = session.agent_terminology.as_ref().and_then(|capture| {
-                            capture
-                                .wait_with_abort(
-                                    &session.cancel_flag,
-                                    Duration::from_millis(
-                                        self.config.asr.connect_timeout_ms.min(5_000),
-                                    ),
-                                )
-                                .and_then(|snapshot| snapshot.select_for_audio3())
-                        });
-                        self.transcribe_full_audio(&audio, context.as_ref())
-                    });
-                    let final_state = invocation.state;
-                    let final_text = invocation.text;
-                    let final_error = invocation.error;
-                    if let (Some(state), Some(started_at)) = (final_state, full_audio_started_at) {
-                        let failure_kind = final_error.as_ref().map(classify_failure);
-                        let _ = self.state.update(|snapshot| {
-                            snapshot.diagnostics.update_session(session_id, |session| {
-                                session.final_pass.status = match state {
-                                    CandidateState::Usable | CandidateState::Degraded => {
-                                        StageStatus::Completed
-                                    }
-                                    CandidateState::Empty => StageStatus::Empty,
-                                    CandidateState::Failed => StageStatus::Failed,
-                                };
-                                session.final_pass.latency_ms = Some(elapsed_ms(started_at));
-                                session.final_pass.failure_kind = failure_kind;
-                            });
-                        });
-                    }
-
-                    let decision = decide_result_source(
-                        self.config.asr.provider,
-                        final_state,
-                        streaming_state,
-                        self.config.asr.fallback_to_local,
-                        realtime_overloaded,
-                    );
-                    match decision {
-                        ResultDecision::Selected(selected)
-                            if selected == SelectedResult::Streaming =>
-                        {
-                            if final_error.is_some() {
-                                let _ = self.state.update(|snapshot| {
-                                    if matches!(snapshot.phase, Phase::Transcribing) {
-                                        snapshot.tooltip =
-                                            "Full-audio ASR failed, using realtime transcript…"
-                                                .into();
-                                    }
-                                });
-                            }
-                            (
-                                remote_transcript.expect("usable streaming candidate"),
-                                selected,
-                            )
+                    match result {
+                        Ok(Some(text)) if !text.trim().is_empty() => {
+                            (text, SelectedResult::Streaming)
                         }
-                        ResultDecision::Selected(selected) => {
-                            (final_text.expect("usable full-audio candidate"), selected)
-                        }
-                        ResultDecision::FallbackNeeded => {
-                            let recovery_tooltip = if native_final_policy.invoke {
-                                "Full-audio ASR failed, falling back locally…"
-                            } else if streaming_state == CandidateState::Failed {
-                                "Realtime ASR failed, falling back locally…"
-                            } else {
-                                "No realtime transcript, falling back locally…"
-                            };
-                            let _ = self.state.update(|snapshot| {
-                                if matches!(snapshot.phase, Phase::Transcribing) {
-                                    snapshot.tooltip = recovery_tooltip.into();
-                                }
-                            });
-                            let text = match self.transcribe_local_fallback(session_id, &audio) {
-                                Ok(text) => text,
-                                Err(error) => {
-                                    self.finish_diagnostics(
-                                        session_id,
-                                        OverallOutcome::Failed,
-                                        SelectedResult::None,
-                                        finalization_started,
-                                    );
-                                    return Err(error);
-                                }
-                            };
-                            let selected = if text.trim().is_empty() {
-                                SelectedResult::None
-                            } else {
-                                SelectedResult::LocalFallback
-                            };
-                            (text, selected)
-                        }
-                        ResultDecision::AuthoritativeEmpty => (String::new(), SelectedResult::None),
-                        ResultDecision::Failed => {
+                        Ok(_) => (String::new(), SelectedResult::None),
+                        Err(kind) => {
                             self.finish_diagnostics(
                                 session_id,
                                 OverallOutcome::Failed,
                                 SelectedResult::None,
                                 finalization_started,
                             );
-                            if let Some(error) = final_error.or(stream_error) {
-                                return Err(error);
-                            }
-                            bail!("Qwen-Audio-3 ASR returned no final transcript");
+                            // Never expose backend error chains, retain a partial
+                            // result for output, or invoke another model on failure.
+                            bail!("Message ASR failed ({})", kind.as_str());
                         }
                     }
                 }
@@ -1823,12 +1429,13 @@ impl Daemon {
             finalization_started,
         );
 
+        let refine = self.config.llm_refinement_enabled();
         self.state.update(|snapshot| {
             snapshot.transcript = raw_transcript.clone();
             snapshot.tooltip = raw_transcript.clone();
             snapshot.raw_transcript = Some(raw_transcript.clone());
             snapshot.refined_transcript = None;
-            snapshot.refinement_status = Some(if self.config.llm.enabled {
+            snapshot.refinement_status = Some(if refine {
                 "pending".into()
             } else {
                 "disabled".into()
@@ -1836,20 +1443,18 @@ impl Daemon {
             snapshot.refinement_changed = None;
         })?;
 
-        let agent_reference = self
-            .config
-            .llm
-            .enabled
-            .then(|| {
-                session.agent_terminology.as_ref().and_then(|capture| {
-                    capture.wait_with_abort(
-                        &session.cancel_flag,
-                        Duration::from_millis(self.config.llm.timeout_ms.min(5_000)),
-                    )
-                })
-            })
-            .flatten();
-        if let Some(reference) = agent_reference.as_ref() {
+        let agent_reference = session.agent_terminology.as_ref().and_then(|capture| {
+            let wait = if message_mode {
+                // The stream already waited for the start-time snapshot. Don't
+                // add a second wait to the stop-to-paste path.
+                Duration::ZERO
+            } else {
+                // Local CLI captures terminology only when refinement is enabled.
+                Duration::from_millis(self.config.llm.timeout_ms.min(5_000))
+            };
+            capture.wait_with_abort(&session.cancel_flag, wait)
+        });
+        if refine && let Some(reference) = agent_reference.as_ref() {
             let selected = reference.select_for_refinement();
             eprintln!(
                 "voice-input refinement: using {} start-time agent context (source_chars={} candidate_count={} terminology_count={} terminology_chars={} extraction_us={})",
@@ -1862,12 +1467,11 @@ impl Daemon {
             );
         }
 
-        let normalized_transcript = agent_reference
-            .as_ref()
-            .map(|reference| reference.normalize_technical_terms(&raw_transcript))
-            .unwrap_or_else(|| raw_transcript.clone());
-
-        let (final_transcript, refinement_status, refinement_changed) = if self.config.llm.enabled {
+        let (final_transcript, refinement_status, refinement_changed) = if refine {
+            let normalized_transcript = agent_reference
+                .as_ref()
+                .map(|reference| reference.normalize_technical_terms(&raw_transcript))
+                .unwrap_or_else(|| raw_transcript.clone());
             self.state.update(|snapshot| {
                 snapshot.phase = Phase::Refining;
                 snapshot.class = "refining".into();
@@ -1895,12 +1499,17 @@ impl Daemon {
                 }
             }
         } else {
-            let changed = normalized_transcript.trim() != raw_transcript.trim();
-            (
-                normalized_transcript.clone(),
-                "disabled".into(),
-                changed.then_some(true),
-            )
+            let text = if message_mode {
+                normalize_message_text(
+                    &raw_transcript,
+                    refinement_context.category,
+                    agent_reference.as_deref(),
+                )
+            } else {
+                raw_transcript.clone()
+            };
+            let changed = text.trim() != raw_transcript.trim();
+            (text, "disabled".into(), changed.then_some(true))
         };
 
         self.state.update(|snapshot| {
@@ -2358,7 +1967,7 @@ fn mark_realtime_overloaded(
         RealtimeAudioEnqueue::Sent => return,
     };
     eprintln!(
-        "voice-input realtime ASR: {log_reason} for session {session_id}; preserving full audio for recovery"
+        "voice-input Message ASR: {log_reason} for session {session_id}; no transcript will be output"
     );
     let _ = state.update(|snapshot| {
         if !snapshot_matches_session(snapshot, session_id) {
@@ -2515,7 +2124,24 @@ fn spawn_reader_thread(
 struct RealtimeEventOutcome {
     transcript: Option<String>,
     saw_finished: bool,
-    session_context_sent: bool,
+}
+
+/// Accept only a fully successful Message task. Failure details are reduced to
+/// bounded categories before they can reach state, logs, or control responses.
+fn complete_message_transcription(
+    backend_result: Result<()>,
+    event_result: Result<RealtimeEventOutcome>,
+    overloaded: bool,
+) -> std::result::Result<Option<String>, FailureKind> {
+    let outcome = event_result.map_err(|error| classify_failure(&error))?;
+    backend_result.map_err(|error| classify_failure(&error))?;
+    if overloaded {
+        return Err(FailureKind::Overloaded);
+    }
+    if !outcome.saw_finished {
+        return Err(FailureKind::Worker);
+    }
+    Ok(outcome.transcript.filter(|text| !text.trim().is_empty()))
 }
 
 #[derive(Clone, Copy)]
@@ -2630,7 +2256,6 @@ fn reset_authoritative_transcript(
 
 fn finalize_realtime_events(
     saw_finished: bool,
-    session_context_sent: bool,
     final_transcript: Option<String>,
     update_diagnostics: impl FnOnce(StageStatus, Option<FailureKind>) -> Result<()>,
 ) -> RealtimeEventOutcome {
@@ -2640,14 +2265,12 @@ fn finalize_realtime_events(
     let (status, failure_kind) = match (saw_finished, has_usable_transcript) {
         (true, true) => (StageStatus::Completed, None),
         (true, false) => (StageStatus::Empty, None),
-        (false, true) => (StageStatus::Degraded, Some(FailureKind::Worker)),
-        (false, false) => (StageStatus::Failed, Some(FailureKind::Worker)),
+        (false, _) => (StageStatus::Failed, Some(FailureKind::Worker)),
     };
     let _ = update_diagnostics(status, failure_kind);
     RealtimeEventOutcome {
-        transcript: final_transcript,
+        transcript: if saw_finished { final_transcript } else { None },
         saw_finished,
-        session_context_sent,
     }
 }
 
@@ -2685,14 +2308,12 @@ fn spawn_realtime_event_thread(
         let mut final_transcript = None;
         let mut realtime_reconstructing = false;
         let mut saw_finished = false;
-        let mut session_context_sent = false;
         let mut logged_first_partial = false;
         let mut logged_first_nonempty_partial = false;
 
         while let Ok(event) = event_rx.recv() {
             match event {
                 backend::AsrEvent::SessionContextSent => {
-                    session_context_sent = true;
                     let _ = state.update(|snapshot| {
                         if snapshot_matches_session(snapshot, session_id) {
                             snapshot.diagnostics.update_session(session_id, |session| {
@@ -3039,7 +2660,6 @@ fn spawn_realtime_event_thread(
             .map(elapsed_ms);
         let outcome = finalize_realtime_events(
             saw_finished,
-            session_context_sent,
             final_transcript,
             |status, terminal_failure_kind| {
                 state.update(|snapshot| {
@@ -3154,57 +2774,11 @@ impl Daemon {
         });
     }
 
-    fn transcribe_local_fallback(&self, session_id: u64, audio: &[i16]) -> Result<String> {
-        let started_at = Instant::now();
-        let _ = self.state.update(|snapshot| {
-            snapshot.diagnostics.update_session(session_id, |session| {
-                session.local_fallback.status = StageStatus::InProgress;
-                session.local_fallback.failure_kind = None;
-            });
-        });
-        let result = self.transcribe_local_audio(audio);
-        let latency_ms = elapsed_ms(started_at);
-        let failure_kind = result.as_ref().err().map(classify_failure);
-        let _ = self.state.update(|snapshot| {
-            snapshot.diagnostics.update_session(session_id, |session| {
-                session.local_fallback.latency_ms = Some(latency_ms);
-                match &result {
-                    Ok(text) if text.trim().is_empty() => {
-                        session.local_fallback.status = StageStatus::Empty;
-                        session.local_fallback.failure_kind = None;
-                    }
-                    Ok(_) => {
-                        session.local_fallback.status = StageStatus::Completed;
-                        session.local_fallback.failure_kind = None;
-                    }
-                    Err(_) => {
-                        session.local_fallback.status = StageStatus::Failed;
-                        session.local_fallback.failure_kind = failure_kind;
-                    }
-                }
-            });
-        });
-        result
-    }
-
-    fn transcribe_full_audio(
-        &self,
-        audio: &[i16],
-        context: Option<&agent_context::Audio3SessionContext>,
-    ) -> Result<Option<String>> {
-        let temp_file = tempfile::NamedTempFile::new()
-            .context("failed to create WAV temp file for full-audio retranscription")?;
-        wav::write_pcm16_wav(temp_file.path(), self.config.audio.sample_rate, audio)?;
-        backend::transcribe_qwen_audio3_full_audio(&self.config, temp_file.path(), context)
-    }
-
     fn transcribe_local_audio(&self, audio: &[i16]) -> Result<String> {
         let temp_file = tempfile::NamedTempFile::new().context("failed to create WAV temp file")?;
         wav::write_pcm16_wav(temp_file.path(), self.config.audio.sample_rate, audio)?;
 
-        let mut local_config = self.config.clone();
-        local_config.asr.provider = AsrProvider::LocalCli;
-        match backend::transcribe(&local_config, temp_file.path()) {
+        match backend::transcribe(&self.config, temp_file.path()) {
             Err(error) if backend::is_empty_transcript_error(&error) => Ok(String::new()),
             result => result,
         }
@@ -3216,32 +2790,7 @@ mod tests {
     use std::{io::Cursor, sync::atomic::AtomicUsize};
 
     use super::*;
-
-    fn healthy_native_final_policy_input() -> NativeFinalPassPolicyInput {
-        NativeFinalPassPolicyInput {
-            mode: NativeFinalPassMode::Adaptive,
-            cancelled: false,
-            has_audio: true,
-            streaming: CandidateState::Usable,
-            worker_interrupted: false,
-            overloaded: false,
-            saw_finished: true,
-            session_context_sent: false,
-            captured_duration_ms: ADAPTIVE_NATIVE_DURATION_MS - 1,
-        }
-    }
-
-    #[test]
-    fn final_pass_kind_is_audio3_native_only() {
-        let mut config = Config::default();
-        assert_eq!(final_pass_kind(&config), FinalPassKind::None);
-
-        config.asr.alibaba_audio3.native_final_pass_mode = NativeFinalPassMode::Always;
-        assert_eq!(final_pass_kind(&config), FinalPassKind::QwenAudio3Native);
-
-        config.asr.provider = AsrProvider::LocalCli;
-        assert_eq!(final_pass_kind(&config), FinalPassKind::None);
-    }
+    use crate::diagnostics::{FinalPassDecision, FinalPassReason};
 
     #[test]
     fn sanitized_backend_errors_map_to_bounded_failure_categories() {
@@ -3250,11 +2799,11 @@ mod tests {
             FailureKind::LocalBackend
         );
         assert_eq!(
-            classify_failure_text("Qwen-Audio-3 native ASR returned HTTP 401"),
+            classify_failure_text("Qwen-Audio Message ASR returned HTTP 401"),
             FailureKind::Authentication
         );
         assert_eq!(
-            classify_failure_text("Qwen-Audio-3 native ASR returned HTTP 429"),
+            classify_failure_text("Qwen-Audio Message ASR returned HTTP 429"),
             FailureKind::RateLimited
         );
     }
@@ -3416,13 +2965,45 @@ mod tests {
         config.asr.provider = AsrProvider::LocalCli;
         config.llm.agent_context_enabled = true;
         config.llm.enabled = true;
+        assert!(config.llm_refinement_enabled());
         assert!(should_build_agent_terminology(&config));
         config.llm.enabled = false;
+        assert!(!config.llm_refinement_enabled());
         assert!(!should_build_agent_terminology(&config));
         config.asr.provider = AsrProvider::AlibabaQwenAudio3;
         assert!(should_build_agent_terminology(&config));
+        config.llm.enabled = true;
+        assert!(!config.llm_refinement_enabled());
+        assert!(should_build_agent_terminology(&config));
         config.llm.agent_context_enabled = false;
         assert!(!should_build_agent_terminology(&config));
+    }
+
+    #[test]
+    fn message_applies_local_terminology_and_chat_rules_without_refinement() {
+        let reference = agent_context::AgentTerminologySnapshot::from_terms(
+            agent_context::AgentKind::Pi,
+            &["DeepSeek-V4-Pro"],
+        );
+        let window = focused_window::parse_control_hint(&["focus=instant-messaging"]).unwrap();
+        let context = capture_refinement_context_at_stop(&Config::default(), false, window);
+        assert!(context.agent.is_none());
+        assert_eq!(
+            normalize_message_text("使用 deepseek_v4_pro。", context.category, Some(&reference)),
+            "使用 DeepSeek-V4-Pro"
+        );
+        assert_eq!(
+            normalize_message_text("要改吗？", context.category, None),
+            "要改吗？"
+        );
+        assert_eq!(
+            normalize_message_text("Yes...", context.category, None),
+            "Yes..."
+        );
+        assert_eq!(
+            normalize_message_text("保留。", RefinementCategory::Default, None),
+            "保留。"
+        );
     }
 
     #[test]
@@ -3464,8 +3045,6 @@ mod tests {
     fn recording_diagnostics_use_actual_session_configuration_and_replace_old_data() {
         let mut config = Config::default();
         config.asr.provider = AsrProvider::AlibabaQwenAudio3;
-        config.asr.alibaba_audio3.native_final_pass_mode = NativeFinalPassMode::Always;
-        config.asr.fallback_to_local = true;
 
         let mut diagnostics = diagnostics_for_session(&config, 40);
         diagnostics.finish_session(40, OverallOutcome::Failed, SelectedResult::None, 7);
@@ -3477,8 +3056,15 @@ mod tests {
             session.provider,
             crate::diagnostics::Provider::AlibabaQwenAudio3
         );
-        assert_eq!(session.final_pass.kind, FinalPassKind::QwenAudio3Native);
-        assert_eq!(session.local_fallback.status, StageStatus::Pending);
+        assert_eq!(session.final_pass.kind, FinalPassKind::None);
+        assert_eq!(session.final_pass.decision, FinalPassDecision::Skipped);
+        assert_eq!(
+            session.final_pass.reason,
+            Some(FinalPassReason::StreamingOnly)
+        );
+        assert_eq!(session.final_pass.status, StageStatus::Inactive);
+        assert_eq!(session.local_primary.status, StageStatus::Inactive);
+        assert_eq!(session.local_fallback.status, StageStatus::Inactive);
         assert_eq!(session.asr_outcome, OverallOutcome::InProgress);
     }
 
@@ -3604,23 +3190,26 @@ mod tests {
     }
 
     #[test]
-    fn old_alibaba_final_then_channel_close_keeps_usable_transcript() {
+    fn message_without_finished_discards_final_even_when_diagnostics_fail() {
         let observed = std::cell::Cell::new(None);
-        let transcript = finalize_realtime_events(
+        let outcome = finalize_realtime_events(
             false,
-            false,
-            Some("usable final".into()),
+            Some("unconfirmed final".into()),
             |status, failure_kind| {
                 observed.set(Some((status, failure_kind)));
                 Err(anyhow!("injected diagnostics persistence failure"))
             },
         );
 
-        assert_eq!(transcript.transcript.as_deref(), Some("usable final"));
-        assert!(!transcript.saw_finished);
+        assert!(outcome.transcript.is_none());
+        assert!(!outcome.saw_finished);
         assert_eq!(
             observed.get(),
-            Some((StageStatus::Degraded, Some(FailureKind::Worker)))
+            Some((StageStatus::Failed, Some(FailureKind::Worker)))
+        );
+        assert_eq!(
+            complete_message_transcription(Ok(()), Ok(outcome), false),
+            Err(FailureKind::Worker)
         );
     }
 
@@ -3631,128 +3220,50 @@ mod tests {
                 "injected task-finished telemetry persistence failure"
             ))
         });
-        let outcome = finalize_realtime_events(
-            saw_finished,
-            true,
-            Some("successful final".into()),
-            |_, _| Err(anyhow!("injected terminal telemetry persistence failure")),
-        );
+        let outcome =
+            finalize_realtime_events(saw_finished, Some("successful final".into()), |_, _| {
+                Err(anyhow!("injected terminal telemetry persistence failure"))
+            });
 
         assert!(outcome.saw_finished);
-        assert!(outcome.session_context_sent);
-        assert_eq!(outcome.transcript.as_deref(), Some("successful final"));
+        assert_eq!(
+            complete_message_transcription(Ok(()), Ok(outcome), false),
+            Ok(Some("successful final".into()))
+        );
     }
 
     #[test]
-    fn adaptive_native_policy_exhaustively_covers_modes_states_and_duration_boundary() {
-        let modes = [
-            NativeFinalPassMode::StreamingOnly,
-            NativeFinalPassMode::Adaptive,
-            NativeFinalPassMode::Always,
-        ];
-        let streaming_states = [
-            CandidateState::Usable,
-            CandidateState::Empty,
-            CandidateState::Failed,
-            CandidateState::Degraded,
-        ];
-        let durations = [
-            ADAPTIVE_NATIVE_DURATION_MS - 1,
-            ADAPTIVE_NATIVE_DURATION_MS,
-            ADAPTIVE_NATIVE_DURATION_MS + 1,
-        ];
-
-        for mode in modes {
-            for streaming in streaming_states {
-                for cancelled in [false, true] {
-                    for has_audio in [false, true] {
-                        for worker_interrupted in [false, true] {
-                            for overloaded in [false, true] {
-                                for saw_finished in [false, true] {
-                                    for session_context_sent in [false, true] {
-                                        for captured_duration_ms in durations {
-                                            let actual = decide_native_final_pass(
-                                                NativeFinalPassPolicyInput {
-                                                    mode,
-                                                    cancelled,
-                                                    has_audio,
-                                                    streaming,
-                                                    worker_interrupted,
-                                                    overloaded,
-                                                    saw_finished,
-                                                    session_context_sent,
-                                                    captured_duration_ms,
-                                                },
-                                            );
-                                            let expected = if cancelled {
-                                                NativeFinalPassPolicyDecision {
-                                                    invoke: false,
-                                                    reason: FinalPassReason::Cancelled,
-                                                }
-                                            } else if !has_audio {
-                                                NativeFinalPassPolicyDecision {
-                                                    invoke: false,
-                                                    reason: FinalPassReason::NoAudio,
-                                                }
-                                            } else if mode == NativeFinalPassMode::StreamingOnly {
-                                                NativeFinalPassPolicyDecision {
-                                                    invoke: false,
-                                                    reason: FinalPassReason::StreamingOnly,
-                                                }
-                                            } else if mode == NativeFinalPassMode::Always {
-                                                NativeFinalPassPolicyDecision {
-                                                    invoke: true,
-                                                    reason: FinalPassReason::Always,
-                                                }
-                                            } else if overloaded {
-                                                NativeFinalPassPolicyDecision {
-                                                    invoke: true,
-                                                    reason: FinalPassReason::Overloaded,
-                                                }
-                                            } else if worker_interrupted {
-                                                NativeFinalPassPolicyDecision {
-                                                    invoke: true,
-                                                    reason: FinalPassReason::Interrupted,
-                                                }
-                                            } else if streaming == CandidateState::Empty {
-                                                NativeFinalPassPolicyDecision {
-                                                    invoke: true,
-                                                    reason: FinalPassReason::Empty,
-                                                }
-                                            } else if matches!(
-                                                streaming,
-                                                CandidateState::Failed | CandidateState::Degraded
-                                            ) {
-                                                NativeFinalPassPolicyDecision {
-                                                    invoke: true,
-                                                    reason: FinalPassReason::Degraded,
-                                                }
-                                            } else if !saw_finished {
-                                                NativeFinalPassPolicyDecision {
-                                                    invoke: true,
-                                                    reason: FinalPassReason::MissingCompletion,
-                                                }
-                                            } else if captured_duration_ms
-                                                >= ADAPTIVE_NATIVE_DURATION_MS
-                                                && !session_context_sent
-                                            {
-                                                NativeFinalPassPolicyDecision {
-                                                    invoke: true,
-                                                    reason: FinalPassReason::Duration,
-                                                }
-                                            } else {
-                                                NativeFinalPassPolicyDecision {
-                                                    invoke: false,
-                                                    reason: FinalPassReason::HealthyStream,
-                                                }
-                                            };
-                                            assert_eq!(
-                                                actual, expected,
-                                                "input: mode={mode:?}, streaming={streaming:?}, cancelled={cancelled}, has_audio={has_audio}, worker_interrupted={worker_interrupted}, overloaded={overloaded}, saw_finished={saw_finished}, session_context_sent={session_context_sent}, duration={captured_duration_ms}"
-                                            );
-                                        }
-                                    }
-                                }
+    fn message_requires_both_workers_finished_and_no_overload() {
+        for backend_ok in [false, true] {
+            for events_ok in [false, true] {
+                for saw_finished in [false, true] {
+                    for overloaded in [false, true] {
+                        for text in [None, Some(""), Some(" \n "), Some("confirmed final")] {
+                            let backend_result = if backend_ok {
+                                Ok(())
+                            } else {
+                                Err(anyhow!("backend failure with private response"))
+                            };
+                            let event_result = if events_ok {
+                                Ok(RealtimeEventOutcome {
+                                    transcript: text.map(str::to_owned),
+                                    saw_finished,
+                                })
+                            } else {
+                                Err(anyhow!("event failure with private response"))
+                            };
+                            let result = complete_message_transcription(
+                                backend_result,
+                                event_result,
+                                overloaded,
+                            );
+                            if backend_ok && events_ok && saw_finished && !overloaded {
+                                assert_eq!(
+                                    result.unwrap().as_deref(),
+                                    text.filter(|text| !text.trim().is_empty())
+                                );
+                            } else {
+                                assert!(result.is_err());
                             }
                         }
                     }
@@ -3762,360 +3273,85 @@ mod tests {
     }
 
     #[test]
-    fn native_final_policy_drives_exact_adaptive_invocation_counts() {
-        let calls = AtomicUsize::new(0);
-        let healthy = decide_native_final_pass(healthy_native_final_policy_input());
-        assert_eq!(
-            healthy,
-            NativeFinalPassPolicyDecision {
-                invoke: false,
-                reason: FinalPassReason::HealthyStream,
-            }
-        );
-        let invocation = execute_native_final_pass(healthy.invoke, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Some("unexpected".into()))
-        });
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(invocation.state, None);
-
-        let mut missing_completion = healthy_native_final_policy_input();
-        missing_completion.saw_finished = false;
-        let mut degraded = healthy_native_final_policy_input();
-        degraded.streaming = CandidateState::Degraded;
-        let mut interrupted = healthy_native_final_policy_input();
-        interrupted.worker_interrupted = true;
-        let mut overloaded = healthy_native_final_policy_input();
-        overloaded.overloaded = true;
-        let mut empty = healthy_native_final_policy_input();
-        empty.streaming = CandidateState::Empty;
-        let mut duration_boundary = healthy_native_final_policy_input();
-        duration_boundary.captured_duration_ms = ADAPTIVE_NATIVE_DURATION_MS;
-        let mut contextual_duration = duration_boundary;
-        contextual_duration.session_context_sent = true;
-        assert_eq!(
-            decide_native_final_pass(contextual_duration),
-            NativeFinalPassPolicyDecision {
-                invoke: false,
-                reason: FinalPassReason::HealthyStream,
-            }
-        );
-
-        for (input, expected_reason) in [
-            (missing_completion, FinalPassReason::MissingCompletion),
-            (degraded, FinalPassReason::Degraded),
-            (interrupted, FinalPassReason::Interrupted),
-            (overloaded, FinalPassReason::Overloaded),
-            (empty, FinalPassReason::Empty),
-            (duration_boundary, FinalPassReason::Duration),
-        ] {
-            let calls = AtomicUsize::new(0);
-            let policy = decide_native_final_pass(input);
+    fn message_finished_without_final_is_silence() {
+        for text in [None, Some(""), Some(" \n ")] {
+            let outcome =
+                finalize_realtime_events(true, text.map(str::to_owned), |status, failure| {
+                    assert_eq!(status, StageStatus::Empty);
+                    assert_eq!(failure, None);
+                    Ok(())
+                });
             assert_eq!(
-                policy,
-                NativeFinalPassPolicyDecision {
-                    invoke: true,
-                    reason: expected_reason,
-                }
-            );
-            let invocation = execute_native_final_pass(policy.invoke, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Some("native result".into()))
-            });
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-            assert_eq!(invocation.state, Some(CandidateState::Usable));
-        }
-    }
-
-    #[test]
-    fn native_final_policy_suppresses_streaming_only_cancel_and_no_audio() {
-        let streaming_only = {
-            let mut input = healthy_native_final_policy_input();
-            input.mode = NativeFinalPassMode::StreamingOnly;
-            input
-        };
-        let cancelled = {
-            let mut input = healthy_native_final_policy_input();
-            input.mode = NativeFinalPassMode::Always;
-            input.cancelled = true;
-            input
-        };
-        let no_audio = {
-            let mut input = healthy_native_final_policy_input();
-            input.mode = NativeFinalPassMode::Always;
-            input.has_audio = false;
-            input
-        };
-
-        for (input, expected_reason) in [
-            (streaming_only, FinalPassReason::StreamingOnly),
-            (cancelled, FinalPassReason::Cancelled),
-            (no_audio, FinalPassReason::NoAudio),
-        ] {
-            let calls = AtomicUsize::new(0);
-            let policy = decide_native_final_pass(input);
-            assert!(!policy.invoke);
-            assert_eq!(policy.reason, expected_reason);
-            let invocation = execute_native_final_pass(policy.invoke, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Some("unexpected".into()))
-            });
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
-            assert_eq!(invocation.state, None);
-        }
-    }
-
-    #[test]
-    fn injected_full_audio_failures_preserve_streaming_or_request_fallback_exactly() {
-        for message in ["native timeout", "native service failure"] {
-            let calls = AtomicUsize::new(0);
-            let invocation = execute_native_final_pass(true, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Err(anyhow!(message))
-            });
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-            assert_eq!(invocation.state, Some(CandidateState::Failed));
-            assert!(invocation.text.is_none());
-            assert!(invocation.error.is_some());
-
-            assert_eq!(
-                decide_result_source(
-                    AsrProvider::AlibabaQwenAudio3,
-                    invocation.state,
-                    CandidateState::Usable,
-                    true,
-                    false,
-                ),
-                ResultDecision::Selected(SelectedResult::Streaming)
-            );
-            assert_eq!(
-                decide_result_source(
-                    AsrProvider::AlibabaQwenAudio3,
-                    invocation.state,
-                    CandidateState::Empty,
-                    true,
-                    false,
-                ),
-                ResultDecision::FallbackNeeded
-            );
-            assert_eq!(
-                decide_result_source(
-                    AsrProvider::AlibabaQwenAudio3,
-                    invocation.state,
-                    CandidateState::Empty,
-                    false,
-                    false,
-                ),
-                ResultDecision::Failed
+                complete_message_transcription(Ok(()), Ok(outcome), false),
+                Ok(None)
             );
         }
     }
 
     #[test]
-    fn captured_audio_duration_uses_exact_thirty_second_boundary() {
-        assert_eq!(captured_audio_duration_ms(479_999, 16_000), 29_999);
-        assert_eq!(captured_audio_duration_ms(480_000, 16_000), 30_000);
-        assert_eq!(captured_audio_duration_ms(480_001, 16_000), 30_000);
-    }
-
-    #[test]
-    fn healthy_short_adaptive_diagnostics_skip_pending_final_stage() {
-        let mut config = Config::default();
-        config.asr.provider = AsrProvider::AlibabaQwenAudio3;
-        config.asr.alibaba_audio3.native_final_pass_mode = NativeFinalPassMode::Adaptive;
-        let mut diagnostics = diagnostics_for_session(&config, 61);
-        let policy = decide_native_final_pass(NativeFinalPassPolicyInput {
-            mode: NativeFinalPassMode::Adaptive,
-            cancelled: false,
-            has_audio: true,
-            streaming: CandidateState::Usable,
-            worker_interrupted: false,
-            overloaded: false,
-            saw_finished: true,
-            session_context_sent: false,
-            captured_duration_ms: ADAPTIVE_NATIVE_DURATION_MS - 1,
-        });
-        diagnostics.update_session(61, |session| {
-            session.final_pass.decision = if policy.invoke {
-                FinalPassDecision::Invoked
+    fn message_failures_expose_only_bounded_categories() {
+        for backend_failed in [false, true] {
+            let error = anyhow!("HTTP 401 private-token private-response private-transcript");
+            let (backend_result, event_result) = if backend_failed {
+                (
+                    Err(error),
+                    Ok(RealtimeEventOutcome {
+                        transcript: Some("must not be output".into()),
+                        saw_finished: true,
+                    }),
+                )
             } else {
-                FinalPassDecision::Skipped
+                (Ok(()), Err(error))
             };
-            session.final_pass.reason = Some(policy.reason);
-            if !policy.invoke {
-                session.final_pass.status = StageStatus::Skipped;
-            }
-        });
-        diagnostics.finish_session(61, OverallOutcome::Completed, SelectedResult::Streaming, 3);
-
-        let final_pass = diagnostics.session.unwrap().final_pass;
-        assert_eq!(final_pass.status, StageStatus::Skipped);
-        assert_eq!(final_pass.decision, FinalPassDecision::Skipped);
-        assert_eq!(final_pass.reason, Some(FinalPassReason::HealthyStream));
-    }
-
-    #[test]
-    fn native_final_policy_is_table_driven_and_fallback_exact() {
-        let final_states = [
-            CandidateState::Usable,
-            CandidateState::Empty,
-            CandidateState::Failed,
-        ];
-        let streaming_states = [
-            CandidateState::Usable,
-            CandidateState::Empty,
-            CandidateState::Failed,
-            CandidateState::Degraded,
-        ];
-
-        for final_state in final_states {
-            for streaming_state in streaming_states {
-                for fallback_enabled in [false, true] {
-                    let decision = decide_result_source(
-                        AsrProvider::AlibabaQwenAudio3,
-                        Some(final_state),
-                        streaming_state,
-                        fallback_enabled,
-                        false,
-                    );
-                    let streaming_usable = matches!(
-                        streaming_state,
-                        CandidateState::Usable | CandidateState::Degraded
-                    );
-                    let expected = match final_state {
-                        CandidateState::Usable => {
-                            ResultDecision::Selected(SelectedResult::QwenAudio3Native)
-                        }
-                        CandidateState::Empty if streaming_usable => {
-                            ResultDecision::Selected(SelectedResult::Streaming)
-                        }
-                        CandidateState::Empty => ResultDecision::AuthoritativeEmpty,
-                        CandidateState::Failed if streaming_usable => {
-                            ResultDecision::Selected(SelectedResult::Streaming)
-                        }
-                        CandidateState::Failed if fallback_enabled => {
-                            ResultDecision::FallbackNeeded
-                        }
-                        CandidateState::Failed => ResultDecision::Failed,
-                        CandidateState::Degraded => unreachable!(),
-                    };
-                    assert_eq!(decision, expected);
-                    assert_eq!(
-                        matches!(decision, ResultDecision::FallbackNeeded),
-                        final_state == CandidateState::Failed
-                            && !streaming_usable
-                            && fallback_enabled
-                    );
-                }
-            }
+            let kind =
+                complete_message_transcription(backend_result, event_result, false).unwrap_err();
+            assert_eq!(kind, FailureKind::Authentication);
+            assert_eq!(
+                format!("Message ASR failed ({})", kind.as_str()),
+                "Message ASR failed (authentication)"
+            );
         }
     }
 
     #[test]
-    fn policy_covers_overload_disabled_pass_and_local_primary() {
-        for (final_state, fallback_enabled, expected) in [
-            (
-                CandidateState::Usable,
-                false,
-                ResultDecision::Selected(SelectedResult::QwenAudio3Native),
-            ),
-            (
-                CandidateState::Empty,
-                true,
-                ResultDecision::AuthoritativeEmpty,
-            ),
-            (CandidateState::Failed, true, ResultDecision::FallbackNeeded),
-            (CandidateState::Failed, false, ResultDecision::Failed),
-        ] {
-            assert_eq!(
-                decide_result_source(
-                    AsrProvider::AlibabaQwenAudio3,
-                    Some(final_state),
-                    CandidateState::Usable,
-                    fallback_enabled,
-                    true,
-                ),
-                expected
-            );
-        }
-        for streaming in [CandidateState::Empty, CandidateState::Failed] {
-            assert_eq!(
-                decide_result_source(AsrProvider::AlibabaQwenAudio3, None, streaming, true, false,),
-                ResultDecision::FallbackNeeded
-            );
-            assert_eq!(
-                decide_result_source(
-                    AsrProvider::AlibabaQwenAudio3,
-                    None,
-                    streaming,
-                    false,
-                    false,
-                ),
-                ResultDecision::Failed
-            );
-        }
-        assert_eq!(
-            decide_result_source(
-                AsrProvider::LocalCli,
-                None,
-                CandidateState::Usable,
-                true,
-                false,
-            ),
-            ResultDecision::Selected(SelectedResult::LocalPrimary)
-        );
-    }
-
-    #[test]
-    fn degraded_streaming_can_be_the_selected_result() {
-        let mut diagnostics = crate::diagnostics::Diagnostics::inactive();
-        diagnostics.start_session(
-            26,
-            crate::diagnostics::Provider::AlibabaQwenAudio3,
-            FinalPassKind::None,
-            false,
-        );
-        diagnostics.update_session(26, |session| {
-            session.streaming.status = StageStatus::Degraded;
-            session.streaming.failure_kind = Some(FailureKind::Worker);
-        });
-        diagnostics.finish_session(26, OverallOutcome::Completed, SelectedResult::Streaming, 9);
-
+    fn local_primary_diagnostics_keep_remote_stages_inactive() {
+        let mut config = Config::default();
+        config.asr.provider = AsrProvider::LocalCli;
+        let diagnostics = diagnostics_for_session(&config, 26);
         let session = diagnostics.session.unwrap();
-        assert_eq!(session.asr_outcome, OverallOutcome::Completed);
-        assert_eq!(session.streaming.status, StageStatus::Degraded);
-        assert_eq!(session.streaming.failure_kind, Some(FailureKind::Worker));
-        assert_eq!(session.selected_result, SelectedResult::Streaming);
+        assert_eq!(session.local_primary.status, StageStatus::Pending);
+        assert_eq!(session.streaming.status, StageStatus::Inactive);
+        assert_eq!(session.final_pass.kind, FinalPassKind::None);
+        assert_eq!(session.final_pass.status, StageStatus::Inactive);
+        assert_eq!(session.local_fallback.status, StageStatus::Inactive);
     }
 
     #[test]
-    fn representative_audio3_streaming_then_native_diagnostics_are_bounded() {
-        let mut diagnostics = crate::diagnostics::Diagnostics::inactive();
-        diagnostics.start_session(
-            27,
-            crate::diagnostics::Provider::AlibabaQwenAudio3,
-            FinalPassKind::QwenAudio3Native,
-            true,
-        );
+    fn message_diagnostics_preserve_legacy_fields_without_running_other_stages() {
+        let mut diagnostics = diagnostics_for_session(&Config::default(), 27);
         diagnostics.update_session(27, |session| {
             session.streaming.status = StageStatus::Completed;
             session.streaming.ready_latency_ms = Some(5);
             session.streaming.finalize_latency_ms = Some(8);
-            session.final_pass.status = StageStatus::Completed;
-            session.final_pass.latency_ms = Some(13);
+            session.streaming.session_context_sent = true;
         });
-        diagnostics.finish_session(
-            27,
-            OverallOutcome::Completed,
-            SelectedResult::QwenAudio3Native,
-            21,
-        );
+        diagnostics.finish_session(27, OverallOutcome::Completed, SelectedResult::Streaming, 21);
 
         let session = diagnostics.session.unwrap();
         assert_eq!(session.asr_outcome, OverallOutcome::Completed);
-        assert_eq!(session.selected_result, SelectedResult::QwenAudio3Native);
-        assert_eq!(session.local_fallback.status, StageStatus::Skipped);
+        assert_eq!(session.selected_result, SelectedResult::Streaming);
+        assert!(session.streaming.session_context_sent);
+        assert_eq!(session.final_pass.kind, FinalPassKind::None);
+        assert_eq!(session.final_pass.decision, FinalPassDecision::Skipped);
+        assert_eq!(
+            session.final_pass.reason,
+            Some(FinalPassReason::StreamingOnly)
+        );
+        assert_eq!(session.final_pass.status, StageStatus::Inactive);
+        assert_eq!(session.local_fallback.status, StageStatus::Inactive);
         let json = serde_json::to_string(&session).unwrap();
+        assert!(json.contains("\"configured_mode\""));
+        assert!(json.contains("\"local_fallback\""));
         assert!(!json.contains("transcript"));
         assert!(!json.contains("endpoint"));
         assert!(!json.contains("model"));
@@ -4128,18 +3364,19 @@ mod tests {
             (32, OverallOutcome::Empty),
             (33, OverallOutcome::Failed),
         ] {
-            let mut diagnostics = crate::diagnostics::Diagnostics::inactive();
-            diagnostics.start_session(
-                session_id,
-                crate::diagnostics::Provider::AlibabaQwenAudio3,
-                FinalPassKind::QwenAudio3Native,
-                true,
-            );
+            let mut diagnostics = diagnostics_for_session(&Config::default(), session_id);
             diagnostics.finish_session(session_id, outcome, SelectedResult::None, 4);
             let session = diagnostics.session.unwrap();
             assert_eq!(session.asr_outcome, outcome);
             assert_eq!(session.selected_result, SelectedResult::None);
             assert_eq!(session.total_asr_latency_ms, Some(4));
+            assert_eq!(session.final_pass.kind, FinalPassKind::None);
+            assert_eq!(session.final_pass.decision, FinalPassDecision::Skipped);
+            assert_eq!(
+                session.final_pass.reason,
+                Some(FinalPassReason::StreamingOnly)
+            );
+            assert_eq!(session.local_fallback.status, StageStatus::Inactive);
         }
     }
 }

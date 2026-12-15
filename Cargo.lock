@@ -1628,7 +1628,6 @@ name = "voice-input"
 version = "0.0.2-beta.2"
 dependencies = [
  "anyhow",
- "base64",
  "dirs",
  "jieba-rs",
  "libc",

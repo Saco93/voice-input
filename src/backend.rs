@@ -21,7 +21,6 @@ use crate::{
     diagnostics::{FailureKind, ProviderErrorCode},
 };
 
-pub(crate) use qwen_audio3::transcribe_full_audio as transcribe_qwen_audio3_full_audio;
 pub use text::apply_script_conversion;
 
 #[derive(Debug, Clone, Copy)]
@@ -125,8 +124,6 @@ pub trait AsrBackend: Send + Sync {
         config: &Config,
         options: AsrSessionOptions,
     ) -> Result<AsrSessionHandle>;
-
-    fn transcribe_file(&self, config: &Config, wav_path: &Path) -> Result<String>;
 }
 
 pub fn build(config: &Config) -> Box<dyn AsrBackend> {
@@ -137,7 +134,11 @@ pub fn build(config: &Config) -> Box<dyn AsrBackend> {
 }
 
 pub fn transcribe(config: &Config, wav_path: &Path) -> Result<String> {
-    build(config).transcribe_file(config, wav_path)
+    anyhow::ensure!(
+        config.asr.provider == AsrProvider::LocalCli,
+        "file transcription requires the local CLI provider"
+    );
+    local_cli::transcribe_file(config, wav_path)
 }
 
 pub fn is_empty_transcript_error(error: &anyhow::Error) -> bool {

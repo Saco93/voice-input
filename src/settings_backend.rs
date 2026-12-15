@@ -344,7 +344,6 @@ fn settings_get(store: &ConfigStore) -> std::result::Result<Value, ProtocolError
             "llm.endpoint_mode": ["custom", "alibaba-workspace"],
             "asr.alibaba_audio3.region": ["beijing", "singapore"],
             "asr.alibaba_audio3.recognition_preset": ["standard", "low-latency-dictation", "long-form", "custom"],
-            "asr.alibaba_audio3.native_final_pass_mode": ["streaming-only", "adaptive", "always"],
             "output.mode": ["type", "clipboard", "paste"],
             "hud.position": ["bottom-center", "bottom-left", "bottom-right"]
         }
@@ -855,9 +854,10 @@ mod tests {
             response["result"]["choices"]["asr.alibaba_audio3.recognition_preset"],
             json!(["standard", "low-latency-dictation", "long-form", "custom"])
         );
-        assert_eq!(
-            response["result"]["choices"]["asr.alibaba_audio3.native_final_pass_mode"],
-            json!(["streaming-only", "adaptive", "always"])
+        assert!(
+            response["result"]["choices"]
+                .get("asr.alibaba_audio3.native_final_pass_mode")
+                .is_none()
         );
         assert_eq!(
             response["result"]["config"]["asr"]["alibaba_audio3"],
@@ -866,18 +866,12 @@ mod tests {
                 "region": "beijing",
                 "workspace_id": "",
                 "endpoint": "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
-                "model": "qwen-audio-3.0-asr-flash-streaming",
+                "model": "qwen-audio-3.1-asr-flash-message",
                 "language_hints_enabled": false,
                 "heartbeat_enabled": false,
                 "recognition_preset": "standard",
                 "max_sentence_silence_ms": 800,
-                "semantic_punctuation_enabled": false,
-                "multi_threshold_mode_enabled": false,
-                "vocabulary": [],
-                "native_endpoint": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
-                "native_model": "qwen-audio-3.0-asr-flash",
-                "native_final_pass_mode": "streaming-only",
-                "native_timeout_ms": 20_000
+                "vocabulary": []
             })
         );
         assert!(!response.to_string().contains("api_key"));
@@ -887,20 +881,15 @@ mod tests {
     fn settings_get_migrates_exact_pairs_without_activating_legacy_workspace_id() {
         let temp = tempfile::tempdir().unwrap();
         let store = ConfigStore::new(temp.path().join("config.toml"));
-        let source = toml::to_string_pretty(&Config::default())
-            .unwrap()
-            .replace(
-                "endpoint_mode = \"workspace\"\nregion = \"beijing\"\nworkspace_id = \"\"\n",
-                "workspace_id = \"llm-legacy\"\n",
-            )
-            .replace(
-                "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
-                "wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference",
-            )
-            .replace(
-                "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
-                "https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
-            );
+        let source = r#"
+[asr]
+provider = "alibaba-qwen-audio3"
+[asr.alibaba_audio3]
+model = "qwen-audio-3.0-asr-flash-streaming"
+workspace_id = "llm-legacy"
+endpoint = "wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference"
+native_endpoint = "https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+"#;
         fs::write(store.path(), source).unwrap();
 
         let get = json!({"version": 1, "id": 37, "method": "settings.get", "params": {}});
@@ -911,6 +900,8 @@ mod tests {
         assert_eq!(audio3["endpoint_mode"], "regional");
         assert_eq!(audio3["region"], "singapore");
         assert_eq!(audio3["workspace_id"], "llm-legacy");
+        assert_eq!(audio3["model"], crate::config::AUDIO3_MESSAGE_MODEL);
+        assert!(audio3.get("native_endpoint").is_none());
 
         let save = json!({
             "version": 1,
@@ -982,17 +973,8 @@ mod tests {
         assert_eq!(response["ok"], true, "{response}");
         let saved = store.load().unwrap().config;
         assert_eq!(saved.asr.alibaba_audio3.workspace_id, "llm-test");
-        let endpoints = saved.asr.alibaba_audio3.resolve_endpoints().unwrap();
-        assert!(
-            endpoints
-                .streaming()
-                .starts_with("wss://llm-test.ap-southeast-1.maas.aliyuncs.com/")
-        );
-        assert!(
-            endpoints
-                .native()
-                .starts_with("https://llm-test.ap-southeast-1.maas.aliyuncs.com/")
-        );
+        let endpoint = saved.asr.alibaba_audio3.streaming_endpoint().unwrap();
+        assert!(endpoint.starts_with("wss://llm-test.ap-southeast-1.maas.aliyuncs.com/"));
         assert_eq!(
             saved.resolve_llm_base_url().unwrap(),
             "https://llm-test.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
@@ -1056,17 +1038,11 @@ mod tests {
             "heartbeat_enabled": true,
             "recognition_preset": "custom",
             "max_sentence_silence_ms": 200,
-            "semantic_punctuation_enabled": false,
-            "multi_threshold_mode_enabled": true,
             "speech_noise_threshold": -0.25,
             "vocabulary": [
                 {"term": "Voice Input", "weight": 5},
                 {"term": "语音输入", "weight": 50}
-            ],
-            "native_endpoint": "https://audio3.example.test/native?opaque=two",
-            "native_model": "audio3-native-test",
-            "native_final_pass_mode": "adaptive",
-            "native_timeout_ms": 42_000
+            ]
         });
         let request = json!({
             "version": 1,
@@ -1105,22 +1081,8 @@ mod tests {
             crate::config::Audio3Region::Singapore
         );
         assert_eq!(
-            saved
-                .asr
-                .alibaba_audio3
-                .resolve_endpoints()
-                .unwrap()
-                .streaming(),
+            saved.asr.alibaba_audio3.streaming_endpoint().unwrap(),
             "wss://audio3.example.test/stream?opaque=one"
-        );
-        assert_eq!(
-            saved
-                .asr
-                .alibaba_audio3
-                .resolve_endpoints()
-                .unwrap()
-                .native(),
-            "https://audio3.example.test/native?opaque=two"
         );
         assert!(saved.asr.alibaba_audio3.language_hints_enabled);
         assert!(saved.asr.alibaba_audio3.heartbeat_enabled);
@@ -1129,15 +1091,10 @@ mod tests {
             crate::config::Audio3RecognitionPreset::Custom
         );
         assert_eq!(saved.asr.alibaba_audio3.max_sentence_silence_ms, 200);
-        assert!(!saved.asr.alibaba_audio3.semantic_punctuation_enabled);
-        assert!(saved.asr.alibaba_audio3.multi_threshold_mode_enabled);
         assert_eq!(saved.asr.alibaba_audio3.speech_noise_threshold, Some(-0.25));
         assert_eq!(saved.asr.alibaba_audio3.vocabulary.len(), 2);
-        assert_eq!(
-            saved.asr.alibaba_audio3.native_final_pass_mode,
-            crate::config::NativeFinalPassMode::Adaptive
-        );
-        assert_eq!(saved.asr.alibaba_audio3.native_timeout_ms, 42_000);
+        assert!(saved.asr.uses_message());
+        assert!(!saved.llm_refinement_enabled());
     }
 
     #[test]
@@ -1151,7 +1108,6 @@ mod tests {
         config["asr"]["alibaba_audio3"]["region"] = json!("singapore");
         config["asr"]["alibaba_audio3"]["workspace_id"] = json!("ignored-json-route-sentinel");
         config["asr"]["alibaba_audio3"]["endpoint"] = json!("dormant streaming bytes");
-        config["asr"]["alibaba_audio3"]["native_endpoint"] = json!("dormant native bytes");
         let save = json!({
             "version": 1,
             "id": 35,
@@ -1186,8 +1142,8 @@ mod tests {
 
         let loaded = store.load().unwrap().config.asr.alibaba_audio3;
         assert_eq!(
-            loaded.resolve_endpoints().unwrap().native(),
-            crate::config::AUDIO3_SINGAPORE_NATIVE_ENDPOINT
+            loaded.streaming_endpoint().unwrap(),
+            crate::config::AUDIO3_SINGAPORE_STREAMING_ENDPOINT
         );
     }
 
@@ -1201,8 +1157,6 @@ mod tests {
         config["asr"]["alibaba_audio3"]["workspace_id"] = json!("llm-test");
         config["asr"]["alibaba_audio3"]["recognition_preset"] = json!("standard");
         config["asr"]["alibaba_audio3"]["max_sentence_silence_ms"] = json!(1);
-        config["asr"]["alibaba_audio3"]["semantic_punctuation_enabled"] = json!(true);
-        config["asr"]["alibaba_audio3"]["multi_threshold_mode_enabled"] = json!(true);
         config["asr"]["alibaba_audio3"]["speech_noise_threshold"] = json!(1.5);
         let save = json!({
             "version": 1,
@@ -1229,20 +1183,6 @@ mod tests {
             Some(1.5)
         );
         assert_eq!(loaded.config.asr.alibaba_audio3.max_sentence_silence_ms, 1);
-        assert!(
-            loaded
-                .config
-                .asr
-                .alibaba_audio3
-                .semantic_punctuation_enabled
-        );
-        assert!(
-            loaded
-                .config
-                .asr
-                .alibaba_audio3
-                .multi_threshold_mode_enabled
-        );
         assert_eq!(
             loaded.config.asr.alibaba_audio3.recognition_preset,
             crate::config::Audio3RecognitionPreset::Standard

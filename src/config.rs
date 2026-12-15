@@ -61,7 +61,6 @@ pub struct AsrConfig {
     pub language: Language,
     pub connect_timeout_ms: u64,
     pub finalize_timeout_ms: u64,
-    pub fallback_to_local: bool,
     #[serde(skip)]
     plaintext_alibaba_credential_loaded: bool,
     pub alibaba_audio3: AlibabaAudio3Config,
@@ -98,15 +97,9 @@ pub struct AlibabaAudio3Config {
     pub heartbeat_enabled: bool,
     pub recognition_preset: Audio3RecognitionPreset,
     pub max_sentence_silence_ms: u32,
-    pub semantic_punctuation_enabled: bool,
-    pub multi_threshold_mode_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speech_noise_threshold: Option<f32>,
     pub vocabulary: Vec<Audio3VocabularyTerm>,
-    pub native_endpoint: String,
-    pub native_model: String,
-    pub native_final_pass_mode: NativeFinalPassMode,
-    pub native_timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -145,6 +138,7 @@ impl Audio3Region {
     }
 }
 
+pub const AUDIO3_MESSAGE_MODEL: &str = "qwen-audio-3.1-asr-flash-message";
 pub const AUDIO3_BEIJING_STREAMING_ENDPOINT: &str =
     "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
 pub const AUDIO3_SINGAPORE_STREAMING_ENDPOINT: &str =
@@ -153,22 +147,6 @@ pub const AUDIO3_BEIJING_NATIVE_ENDPOINT: &str =
     "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation";
 pub const AUDIO3_SINGAPORE_NATIVE_ENDPOINT: &str =
     "https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedAudio3Endpoints {
-    streaming: String,
-    native: String,
-}
-
-impl ResolvedAudio3Endpoints {
-    pub fn streaming(&self) -> &str {
-        &self.streaming
-    }
-
-    pub fn native(&self) -> &str {
-        &self.native
-    }
-}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -183,8 +161,6 @@ pub enum Audio3RecognitionPreset {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EffectiveAudio3RecognitionControls {
     pub max_sentence_silence_ms: u32,
-    pub semantic_punctuation_enabled: bool,
-    pub multi_threshold_mode_enabled: bool,
     pub speech_noise_threshold: Option<f32>,
 }
 
@@ -200,87 +176,34 @@ impl AlibabaAudio3Config {
         Ok(format!("{}.{region}.maas.aliyuncs.com", self.workspace_id))
     }
 
-    pub fn resolve_endpoints(&self) -> Result<ResolvedAudio3Endpoints> {
+    pub fn streaming_endpoint(&self) -> Result<String> {
         match self.endpoint_mode {
             Audio3EndpointMode::Workspace => {
                 let host = self.workspace_api_host()?;
-                return Ok(ResolvedAudio3Endpoints {
-                    streaming: format!("wss://{host}/api-ws/v1/inference"),
-                    native: format!(
-                        "https://{host}/api/v1/services/aigc/multimodal-generation/generation"
-                    ),
-                });
+                Ok(format!("wss://{host}/api-ws/v1/inference"))
             }
-            Audio3EndpointMode::Custom => {
-                return Ok(ResolvedAudio3Endpoints {
-                    streaming: self.endpoint.clone(),
-                    native: self.native_endpoint.clone(),
-                });
-            }
-            Audio3EndpointMode::Regional => {}
+            Audio3EndpointMode::Custom => Ok(self.endpoint.clone()),
+            Audio3EndpointMode::Regional => Ok(match self.region {
+                Audio3Region::Beijing => AUDIO3_BEIJING_STREAMING_ENDPOINT.into(),
+                Audio3Region::Singapore => AUDIO3_SINGAPORE_STREAMING_ENDPOINT.into(),
+            }),
         }
-
-        let (streaming, native) = match self.region {
-            Audio3Region::Beijing => (
-                AUDIO3_BEIJING_STREAMING_ENDPOINT,
-                AUDIO3_BEIJING_NATIVE_ENDPOINT,
-            ),
-            Audio3Region::Singapore => (
-                AUDIO3_SINGAPORE_STREAMING_ENDPOINT,
-                AUDIO3_SINGAPORE_NATIVE_ENDPOINT,
-            ),
-        };
-        Ok(ResolvedAudio3Endpoints {
-            streaming: streaming.into(),
-            native: native.into(),
-        })
     }
 
     pub fn effective_recognition_controls(&self) -> EffectiveAudio3RecognitionControls {
-        match self.recognition_preset {
-            Audio3RecognitionPreset::Standard => EffectiveAudio3RecognitionControls {
-                max_sentence_silence_ms: 800,
-                semantic_punctuation_enabled: false,
-                multi_threshold_mode_enabled: false,
-                speech_noise_threshold: None,
+        let max_sentence_silence_ms = match self.recognition_preset {
+            Audio3RecognitionPreset::Standard => 800,
+            Audio3RecognitionPreset::LowLatencyDictation => 400,
+            Audio3RecognitionPreset::LongForm => 1_300,
+            Audio3RecognitionPreset::Custom => self.max_sentence_silence_ms,
+        };
+        EffectiveAudio3RecognitionControls {
+            max_sentence_silence_ms,
+            speech_noise_threshold: if self.recognition_preset == Audio3RecognitionPreset::Custom {
+                self.speech_noise_threshold
+            } else {
+                None
             },
-            Audio3RecognitionPreset::LowLatencyDictation => EffectiveAudio3RecognitionControls {
-                max_sentence_silence_ms: 400,
-                semantic_punctuation_enabled: false,
-                multi_threshold_mode_enabled: true,
-                speech_noise_threshold: None,
-            },
-            Audio3RecognitionPreset::LongForm => EffectiveAudio3RecognitionControls {
-                max_sentence_silence_ms: 1_300,
-                semantic_punctuation_enabled: true,
-                multi_threshold_mode_enabled: false,
-                speech_noise_threshold: None,
-            },
-            Audio3RecognitionPreset::Custom => EffectiveAudio3RecognitionControls {
-                max_sentence_silence_ms: self.max_sentence_silence_ms,
-                semantic_punctuation_enabled: self.semantic_punctuation_enabled,
-                multi_threshold_mode_enabled: self.multi_threshold_mode_enabled,
-                speech_noise_threshold: self.speech_noise_threshold,
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum NativeFinalPassMode {
-    #[default]
-    StreamingOnly,
-    Adaptive,
-    Always,
-}
-
-impl NativeFinalPassMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::StreamingOnly => "streaming-only",
-            Self::Adaptive => "adaptive",
-            Self::Always => "always",
         }
     }
 }
@@ -298,15 +221,10 @@ struct RawAlibabaAudio3Config {
     heartbeat_enabled: bool,
     recognition_preset: Option<Audio3RecognitionPreset>,
     max_sentence_silence_ms: u32,
-    semantic_punctuation_enabled: bool,
-    multi_threshold_mode_enabled: Option<bool>,
     speech_noise_threshold: Option<f32>,
     vocabulary: Vec<Audio3VocabularyTerm>,
+    // Only used to recognize canonical endpoint pairs in pre-routing files.
     native_endpoint: String,
-    native_model: String,
-    native_final_pass_mode: Option<NativeFinalPassMode>,
-    native_final_pass_enabled: Option<bool>,
-    native_timeout_ms: u64,
 }
 
 impl Default for RawAlibabaAudio3Config {
@@ -323,15 +241,9 @@ impl Default for RawAlibabaAudio3Config {
             heartbeat_enabled: defaults.heartbeat_enabled,
             recognition_preset: None,
             max_sentence_silence_ms: defaults.max_sentence_silence_ms,
-            semantic_punctuation_enabled: defaults.semantic_punctuation_enabled,
-            multi_threshold_mode_enabled: None,
             speech_noise_threshold: None,
             vocabulary: defaults.vocabulary,
-            native_endpoint: defaults.native_endpoint,
-            native_model: defaults.native_model,
-            native_final_pass_mode: None,
-            native_final_pass_enabled: None,
-            native_timeout_ms: defaults.native_timeout_ms,
+            native_endpoint: AUDIO3_BEIJING_NATIVE_ENDPOINT.into(),
         }
     }
 }
@@ -342,22 +254,12 @@ impl<'de> Deserialize<'de> for AlibabaAudio3Config {
         D: serde::Deserializer<'de>,
     {
         let raw = RawAlibabaAudio3Config::deserialize(deserializer)?;
-        let legacy_mode = raw.native_final_pass_enabled.map(|enabled| {
-            if enabled {
-                NativeFinalPassMode::Always
-            } else {
-                NativeFinalPassMode::StreamingOnly
+        // Upgrade the shipped 3.0 IDs without overwriting custom Message deployments.
+        let model = match raw.model.trim() {
+            "qwen-audio-3.0-asr-flash-streaming" | "qwen-audio-3.0-asr-flash" => {
+                AUDIO3_MESSAGE_MODEL.into()
             }
-        });
-        let native_final_pass_mode = match (raw.native_final_pass_mode, legacy_mode) {
-            (Some(mode), Some(legacy)) if mode != legacy => {
-                return Err(serde::de::Error::custom(
-                    "ambiguous Audio3 native final-pass configuration: mode conflicts with legacy setting",
-                ));
-            }
-            (Some(mode), _) => mode,
-            (None, Some(mode)) => mode,
-            (None, None) => NativeFinalPassMode::StreamingOnly,
+            _ => raw.model,
         };
         let (endpoint_mode, region) = match raw.endpoint_mode {
             Some(mode) => (mode, raw.region.unwrap_or_default()),
@@ -379,13 +281,8 @@ impl<'de> Deserialize<'de> for AlibabaAudio3Config {
             }
             None => (Audio3EndpointMode::Custom, raw.region.unwrap_or_default()),
         };
-        let multi_threshold_mode_enabled = raw.multi_threshold_mode_enabled.unwrap_or(false);
         let recognition_preset = raw.recognition_preset.unwrap_or_else(|| {
-            if raw.max_sentence_silence_ms == 800
-                && !raw.semantic_punctuation_enabled
-                && !multi_threshold_mode_enabled
-                && raw.speech_noise_threshold.is_none()
-            {
+            if raw.max_sentence_silence_ms == 800 && raw.speech_noise_threshold.is_none() {
                 Audio3RecognitionPreset::Standard
             } else {
                 Audio3RecognitionPreset::Custom
@@ -397,19 +294,13 @@ impl<'de> Deserialize<'de> for AlibabaAudio3Config {
             workspace_id: raw.workspace_id,
             endpoint: raw.endpoint,
             api_key: raw.api_key,
-            model: raw.model,
+            model,
             language_hints_enabled: raw.language_hints_enabled,
             heartbeat_enabled: raw.heartbeat_enabled,
             recognition_preset,
             max_sentence_silence_ms: raw.max_sentence_silence_ms,
-            semantic_punctuation_enabled: raw.semantic_punctuation_enabled,
-            multi_threshold_mode_enabled,
             speech_noise_threshold: raw.speech_noise_threshold,
             vocabulary: raw.vocabulary,
-            native_endpoint: raw.native_endpoint,
-            native_model: raw.native_model,
-            native_final_pass_mode,
-            native_timeout_ms: raw.native_timeout_ms,
         })
     }
 }
@@ -538,7 +429,6 @@ struct RawAsrConfig {
     language: Language,
     connect_timeout_ms: u64,
     finalize_timeout_ms: u64,
-    fallback_to_local: bool,
     #[serde(rename = "alibaba")]
     legacy_alibaba: LegacyAlibabaCredentialConfig,
     alibaba_audio3: AlibabaAudio3Config,
@@ -557,7 +447,6 @@ impl Default for RawAsrConfig {
             language: defaults.language,
             connect_timeout_ms: defaults.connect_timeout_ms,
             finalize_timeout_ms: defaults.finalize_timeout_ms,
-            fallback_to_local: defaults.fallback_to_local,
             legacy_alibaba: LegacyAlibabaCredentialConfig::default(),
             alibaba_audio3: defaults.alibaba_audio3,
         }
@@ -588,7 +477,6 @@ impl RawAsrConfig {
             language: self.language,
             connect_timeout_ms: self.connect_timeout_ms,
             finalize_timeout_ms: self.finalize_timeout_ms,
-            fallback_to_local: self.fallback_to_local,
             plaintext_alibaba_credential_loaded,
             alibaba_audio3: self.alibaba_audio3,
         }
@@ -605,40 +493,22 @@ fn migrate_legacy_realtime_route(audio3: &mut AlibabaAudio3Config, endpoint: &st
             audio3.endpoint_mode = Audio3EndpointMode::Regional;
             audio3.region = Audio3Region::Beijing;
             audio3.endpoint = AUDIO3_BEIJING_STREAMING_ENDPOINT.into();
-            audio3.native_endpoint = AUDIO3_BEIJING_NATIVE_ENDPOINT.into();
         }
         SINGAPORE_REALTIME_ENDPOINT => {
             audio3.endpoint_mode = Audio3EndpointMode::Regional;
             audio3.region = Audio3Region::Singapore;
             audio3.endpoint = AUDIO3_SINGAPORE_STREAMING_ENDPOINT.into();
-            audio3.native_endpoint = AUDIO3_SINGAPORE_NATIVE_ENDPOINT.into();
         }
         custom => {
             audio3.endpoint_mode = Audio3EndpointMode::Custom;
             audio3.endpoint = custom.into();
             let Ok(mut streaming) = Url::parse(custom) else {
-                audio3.native_endpoint = custom.into();
                 return;
             };
             if let Some(prefix) = streaming.path().strip_suffix("/realtime") {
                 streaming.set_path(&format!("{prefix}/inference"));
             }
             audio3.endpoint = streaming.to_string();
-
-            let mut native = streaming;
-            let native_scheme = if native.scheme() == "wss" {
-                "https"
-            } else {
-                "http"
-            };
-            if native.set_scheme(native_scheme).is_err() {
-                audio3.native_endpoint = custom.into();
-                return;
-            }
-            native.set_path("/api/v1/services/aigc/multimodal-generation/generation");
-            native.set_query(None);
-            native.set_fragment(None);
-            audio3.native_endpoint = native.to_string();
         }
     }
 }
@@ -735,7 +605,6 @@ impl Default for Config {
                 language: Language::SimplifiedChinese,
                 connect_timeout_ms: 5_000,
                 finalize_timeout_ms: 8_000,
-                fallback_to_local: true,
                 plaintext_alibaba_credential_loaded: false,
                 alibaba_audio3: AlibabaAudio3Config {
                     endpoint_mode: Audio3EndpointMode::Workspace,
@@ -743,19 +612,13 @@ impl Default for Config {
                     workspace_id: String::new(),
                     endpoint: AUDIO3_BEIJING_STREAMING_ENDPOINT.into(),
                     api_key: String::new(),
-                    model: "qwen-audio-3.0-asr-flash-streaming".into(),
+                    model: AUDIO3_MESSAGE_MODEL.into(),
                     language_hints_enabled: false,
                     heartbeat_enabled: false,
                     recognition_preset: Audio3RecognitionPreset::Standard,
                     max_sentence_silence_ms: 800,
-                    semantic_punctuation_enabled: false,
-                    multi_threshold_mode_enabled: false,
                     speech_noise_threshold: None,
                     vocabulary: Vec::new(),
-                    native_endpoint: AUDIO3_BEIJING_NATIVE_ENDPOINT.into(),
-                    native_model: "qwen-audio-3.0-asr-flash".into(),
-                    native_final_pass_mode: NativeFinalPassMode::StreamingOnly,
-                    native_timeout_ms: 20_000,
                 },
             },
             output: OutputConfig {
@@ -842,6 +705,10 @@ impl Config {
         Ok(store.path().to_path_buf())
     }
 
+    pub fn llm_refinement_enabled(&self) -> bool {
+        self.llm.enabled && !self.asr.uses_message()
+    }
+
     pub fn validate(&self) -> std::result::Result<(), ValidationError> {
         let mut fields = BTreeMap::new();
         validate_text(&mut fields, "state_file", &self.state_file, 4_096, true);
@@ -899,7 +766,7 @@ impl Config {
             "asr.backend_command",
             &self.asr.backend_command,
             4_096,
-            self.asr.provider != AsrProvider::LocalCli && !self.asr.fallback_to_local,
+            self.asr.provider != AsrProvider::LocalCli,
         );
         // An empty engine intentionally delegates engine selection to the local backend.
         validate_text(&mut fields, "asr.engine", &self.asr.engine, 256, true);
@@ -931,6 +798,12 @@ impl Config {
         }
 
         if self.asr.provider == AsrProvider::AlibabaQwenAudio3 {
+            if self.audio.sample_rate != 16_000 {
+                fields.insert(
+                    "audio.sample_rate".into(),
+                    "Qwen-Audio Message requires a sample rate of 16000 Hz".into(),
+                );
+            }
             match self.asr.alibaba_audio3.endpoint_mode {
                 Audio3EndpointMode::Custom => {
                     validate_url(
@@ -938,13 +811,6 @@ impl Config {
                         "asr.alibaba_audio3.endpoint",
                         &self.asr.alibaba_audio3.endpoint,
                         &["ws", "wss"],
-                        false,
-                    );
-                    validate_url(
-                        &mut fields,
-                        "asr.alibaba_audio3.native_endpoint",
-                        &self.asr.alibaba_audio3.native_endpoint,
-                        &["http", "https"],
                         false,
                     );
                 }
@@ -955,13 +821,6 @@ impl Config {
                 &mut fields,
                 "asr.alibaba_audio3.model",
                 &self.asr.alibaba_audio3.model,
-                512,
-                false,
-            );
-            validate_text(
-                &mut fields,
-                "asr.alibaba_audio3.native_model",
-                &self.asr.alibaba_audio3.native_model,
                 512,
                 false,
             );
@@ -982,27 +841,8 @@ impl Config {
                     "must be between -1 and 1".into(),
                 );
             }
-            if self.asr.alibaba_audio3.recognition_preset == Audio3RecognitionPreset::Custom
-                && recognition.semantic_punctuation_enabled
-                && recognition.multi_threshold_mode_enabled
-            {
-                fields.insert(
-                    "asr.alibaba_audio3.multi_threshold_mode_enabled".into(),
-                    "cannot be combined with semantic punctuation in the custom preset".into(),
-                );
-            }
             if let Some(message) = validate_audio3_vocabulary(&self.asr.alibaba_audio3.vocabulary) {
                 fields.insert("asr.alibaba_audio3.vocabulary".into(), message);
-            }
-            if self.asr.alibaba_audio3.native_final_pass_mode != NativeFinalPassMode::StreamingOnly
-            {
-                range(
-                    &mut fields,
-                    "asr.alibaba_audio3.native_timeout_ms",
-                    self.asr.alibaba_audio3.native_timeout_ms,
-                    100,
-                    120_000,
-                );
             }
         }
 
@@ -1072,9 +912,9 @@ impl Config {
                 "llm.api_base_url",
                 &self.llm.api_base_url,
                 &["http", "https"],
-                !self.llm.enabled,
+                !self.llm_refinement_enabled(),
             );
-        } else if self.llm.enabled && self.llm.credential_id != "alibaba-api-key" {
+        } else if self.llm_refinement_enabled() && self.llm.credential_id != "alibaba-api-key" {
             fields.insert(
                 "llm.credential_id".into(),
                 "must select the Alibaba credential for workspace routing".into(),
@@ -1093,7 +933,7 @@ impl Config {
             "llm.model",
             &self.llm.model,
             512,
-            !self.llm.enabled,
+            !self.llm_refinement_enabled(),
         );
         range(
             &mut fields,
@@ -1151,7 +991,8 @@ impl Config {
     fn uses_alibaba_workspace(&self) -> bool {
         (self.asr.provider == AsrProvider::AlibabaQwenAudio3
             && self.asr.alibaba_audio3.endpoint_mode == Audio3EndpointMode::Workspace)
-            || (self.llm.enabled && self.llm.endpoint_mode == LlmEndpointMode::AlibabaWorkspace)
+            || (self.llm_refinement_enabled()
+                && self.llm.endpoint_mode == LlmEndpointMode::AlibabaWorkspace)
     }
 
     pub fn validate_workspace_selection(&self) -> std::result::Result<(), ValidationError> {
@@ -1591,6 +1432,10 @@ fn set_private_path(path: &Path) -> Result<()> {
 }
 
 impl AsrConfig {
+    pub fn uses_message(&self) -> bool {
+        self.provider == AsrProvider::AlibabaQwenAudio3
+    }
+
     pub fn active_engine_label(&self) -> String {
         match self.provider {
             AsrProvider::LocalCli => self.engine.clone(),
@@ -1601,17 +1446,7 @@ impl AsrConfig {
     pub fn active_model_label(&self) -> String {
         match self.provider {
             AsrProvider::LocalCli => self.model.clone(),
-            AsrProvider::AlibabaQwenAudio3 => {
-                if self.alibaba_audio3.native_final_pass_mode != NativeFinalPassMode::StreamingOnly
-                {
-                    format!(
-                        "{} -> {}",
-                        self.alibaba_audio3.model, self.alibaba_audio3.native_model
-                    )
-                } else {
-                    self.alibaba_audio3.model.clone()
-                }
-            }
+            AsrProvider::AlibabaQwenAudio3 => self.alibaba_audio3.model.clone(),
         }
     }
 }
@@ -1668,17 +1503,18 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::{
-        AUDIO3_BEIJING_NATIVE_ENDPOINT, AUDIO3_BEIJING_STREAMING_ENDPOINT,
+        AUDIO3_BEIJING_NATIVE_ENDPOINT, AUDIO3_BEIJING_STREAMING_ENDPOINT, AUDIO3_MESSAGE_MODEL,
         AUDIO3_SINGAPORE_NATIVE_ENDPOINT, AUDIO3_SINGAPORE_STREAMING_ENDPOINT, AsrProvider,
         Audio3EndpointMode, Audio3RecognitionPreset, Audio3Region, Audio3VocabularyTerm, Config,
         ConfigStore, EffectiveAudio3RecognitionControls, HudPosition, Language,
         MAX_AGENT_CONTEXT_CHARS, MAX_AUDIO3_VOCABULARY_BYTES, MIN_AGENT_CONTEXT_CHARS,
-        NativeFinalPassMode, RevisionConflict,
+        RevisionConflict,
     };
 
     #[test]
     fn validation_reports_field_map() {
         let mut config = Config::default();
+        config.asr.provider = AsrProvider::LocalCli;
         config.audio.sample_rate = 1;
         config.asr.alibaba_audio3.speech_noise_threshold = Some(f32::NAN);
         config.llm.enabled = true;
@@ -1752,9 +1588,13 @@ mod tests {
             .expect("Audio3 and documented empty local defaults are valid");
 
         config.asr.backend_command.clear();
+        config
+            .validate()
+            .expect("Message never calls a local backend");
+        config.asr.provider = AsrProvider::LocalCli;
         let error = config
             .validate()
-            .expect_err("local fallback still requires its backend executable");
+            .expect_err("local recognition requires its backend executable");
         assert!(error.fields.contains_key("asr.backend_command"));
     }
 
@@ -1841,7 +1681,7 @@ mod tests {
         );
         assert_eq!(
             config.asr.alibaba_audio3.model,
-            "qwen-audio-3.0-asr-flash-streaming"
+            "qwen-audio-3.1-asr-flash-message"
         );
         assert!(!config.asr.alibaba_audio3.language_hints_enabled);
         assert!(!config.asr.alibaba_audio3.heartbeat_enabled);
@@ -1850,32 +1690,10 @@ mod tests {
             Audio3RecognitionPreset::Standard
         );
         assert_eq!(config.asr.alibaba_audio3.max_sentence_silence_ms, 800);
-        assert!(!config.asr.alibaba_audio3.semantic_punctuation_enabled);
-        assert!(!config.asr.alibaba_audio3.multi_threshold_mode_enabled);
         assert_eq!(config.asr.alibaba_audio3.speech_noise_threshold, None);
-        assert_eq!(
-            config.asr.alibaba_audio3.effective_recognition_controls(),
-            EffectiveAudio3RecognitionControls {
-                max_sentence_silence_ms: 800,
-                semantic_punctuation_enabled: false,
-                multi_threshold_mode_enabled: false,
-                speech_noise_threshold: None,
-            }
-        );
         assert!(config.asr.alibaba_audio3.vocabulary.is_empty());
-        assert_eq!(
-            config.asr.alibaba_audio3.native_endpoint,
-            "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
-        );
-        assert_eq!(
-            config.asr.alibaba_audio3.native_model,
-            "qwen-audio-3.0-asr-flash"
-        );
-        assert_eq!(
-            config.asr.alibaba_audio3.native_final_pass_mode,
-            NativeFinalPassMode::StreamingOnly
-        );
-        assert_eq!(config.asr.alibaba_audio3.native_timeout_ms, 20_000);
+        assert!(config.asr.uses_message());
+        assert!(!config.llm_refinement_enabled());
     }
 
     #[test]
@@ -1898,7 +1716,7 @@ mod tests {
 
         config.asr.alibaba_audio3.endpoint =
             "wss://dashscope.aliyuncs.com/api-ws/v1/inference".into();
-        config.asr.alibaba_audio3.model = "qwen-audio-3.0-asr-flash-streaming".into();
+        config.asr.alibaba_audio3.model = AUDIO3_MESSAGE_MODEL.into();
         config.validate().expect("valid provider configuration");
 
         config.asr.alibaba_audio3.recognition_preset = Audio3RecognitionPreset::Custom;
@@ -1925,9 +1743,8 @@ mod tests {
     }
 
     #[test]
-    fn audio3_custom_threshold_and_control_interactions_are_validated_when_active() {
+    fn audio3_custom_threshold_is_validated_when_active() {
         let mut config = Config::default();
-        config.asr.provider = AsrProvider::AlibabaQwenAudio3;
 
         config.asr.alibaba_audio3.recognition_preset = Audio3RecognitionPreset::Custom;
 
@@ -1943,16 +1760,6 @@ mod tests {
                 "must be between -1 and 1"
             );
         }
-
-        config.asr.alibaba_audio3.speech_noise_threshold = None;
-        config.asr.alibaba_audio3.semantic_punctuation_enabled = true;
-        config.asr.alibaba_audio3.multi_threshold_mode_enabled = true;
-        let error = config
-            .validate()
-            .expect_err("custom semantic and multi-threshold controls conflict");
-        let message = &error.fields["asr.alibaba_audio3.multi_threshold_mode_enabled"];
-        assert!(!message.contains("true"));
-        assert!(!message.contains("false"));
 
         config.asr.alibaba_audio3.recognition_preset = Audio3RecognitionPreset::LongForm;
         config.asr.alibaba_audio3.max_sentence_silence_ms = 1;
@@ -2006,8 +1813,6 @@ mod tests {
         config.asr.provider = AsrProvider::LocalCli;
         config.asr.alibaba_audio3.recognition_preset = Audio3RecognitionPreset::Custom;
         config.asr.alibaba_audio3.max_sentence_silence_ms = 1;
-        config.asr.alibaba_audio3.semantic_punctuation_enabled = true;
-        config.asr.alibaba_audio3.multi_threshold_mode_enabled = true;
         config.asr.alibaba_audio3.speech_noise_threshold = Some(1.5);
         config
             .validate()
@@ -2015,45 +1820,72 @@ mod tests {
     }
 
     #[test]
-    fn audio3_active_model_label_includes_enabled_native_final_pass() {
-        let mut config = Config::default();
-        config.asr.provider = AsrProvider::AlibabaQwenAudio3;
+    fn message_migrates_legacy_settings_without_losing_terminology_or_routing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            r#"
+[asr]
+provider = "alibaba-qwen-audio3"
+fallback_to_local = true
+[asr.alibaba_audio3]
+model = "qwen-audio-3.0-asr-flash-streaming"
+endpoint_mode = "workspace"
+workspace_id = "example"
+region = "singapore"
+recognition_preset = "long-form"
+semantic_punctuation_enabled = true
+native_final_pass_mode = "adaptive"
+native_model = "qwen-audio-3.0-asr-flash"
+vocabulary = [{ term = "Voice Input", weight = 5 }]
+[llm]
+enabled = true
+model = "qwen3.8-27b"
+agent_context_enabled = true
+agent_context_max_chars = 6000
+"#,
+        )
+        .unwrap();
+        let store = ConfigStore::new(path.clone());
+        let mut config = store.load().unwrap().config;
+        assert_eq!(config.asr.active_model_label(), AUDIO3_MESSAGE_MODEL);
+        assert!(!config.llm_refinement_enabled());
+        assert!(config.llm.agent_context_enabled);
+        let audio3 = &config.asr.alibaba_audio3;
+        assert_eq!(audio3.vocabulary[0].term, "Voice Input");
         assert_eq!(
-            config.asr.active_model_label(),
-            "qwen-audio-3.0-asr-flash-streaming"
+            audio3
+                .effective_recognition_controls()
+                .max_sentence_silence_ms,
+            1300
         );
-
-        config.asr.alibaba_audio3.native_final_pass_mode = NativeFinalPassMode::Always;
         assert_eq!(
-            config.asr.active_model_label(),
-            "qwen-audio-3.0-asr-flash-streaming -> qwen-audio-3.0-asr-flash"
+            audio3.streaming_endpoint().unwrap(),
+            "wss://example.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/inference"
         );
-    }
-
-    #[test]
-    fn audio3_native_timeout_is_validated_only_for_selected_enabled_final_pass() {
-        let mut config = Config::default();
-        config.asr.provider = AsrProvider::LocalCli;
-        config.asr.alibaba_audio3.native_timeout_ms = 0;
-        config
-            .validate()
-            .expect("inactive Audio3 native timeout is ignored");
-
-        config.asr.provider = AsrProvider::AlibabaQwenAudio3;
-
-        config
-            .validate()
-            .expect("disabled Audio3 final pass ignores its timeout");
-
-        config.asr.alibaba_audio3.native_final_pass_mode = NativeFinalPassMode::Adaptive;
-        let error = config
-            .validate()
-            .expect_err("enabled Audio3 final pass validates its timeout");
+        store.save(&config, None).unwrap();
+        let saved = fs::read_to_string(path).unwrap();
+        assert!(saved.contains(AUDIO3_MESSAGE_MODEL));
+        for retired in [
+            "native_",
+            "fallback_to_local",
+            "semantic_punctuation_enabled",
+            "qwen-audio-3.0",
+        ] {
+            assert!(!saved.contains(retired));
+        }
+        config.audio.sample_rate = 48_000;
         assert!(
-            error
+            config
+                .validate()
+                .unwrap_err()
                 .fields
-                .contains_key("asr.alibaba_audio3.native_timeout_ms")
+                .contains_key("audio.sample_rate")
         );
+        config.asr.provider = AsrProvider::LocalCli;
+        assert!(config.llm_refinement_enabled());
+        config.validate().unwrap();
     }
 
     #[test]
@@ -2074,24 +1906,16 @@ model = "legacy-model"
 "#;
         let asr: super::AsrConfig = toml::from_str(old).expect("old ASR config");
         assert_eq!(asr.provider, AsrProvider::AlibabaQwenAudio3);
-        assert_eq!(
-            asr.alibaba_audio3.model,
-            "qwen-audio-3.0-asr-flash-streaming"
-        );
+        assert_eq!(asr.alibaba_audio3.model, "qwen-audio-3.1-asr-flash-message");
         assert!(!asr.alibaba_audio3.language_hints_enabled);
         assert!(!asr.alibaba_audio3.heartbeat_enabled);
         assert_eq!(
             asr.alibaba_audio3.recognition_preset,
             Audio3RecognitionPreset::Standard
         );
-        assert!(!asr.alibaba_audio3.multi_threshold_mode_enabled);
         assert_eq!(asr.alibaba_audio3.speech_noise_threshold, None);
         assert!(asr.alibaba_audio3.vocabulary.is_empty());
-        assert_eq!(
-            asr.alibaba_audio3.native_final_pass_mode,
-            NativeFinalPassMode::StreamingOnly
-        );
-        assert_eq!(asr.alibaba_audio3.native_timeout_ms, 20_000);
+        assert!(asr.uses_message());
     }
 
     #[test]
@@ -2170,10 +1994,7 @@ endpoint = "ws://127.0.0.1:8123/proxy/realtime?tenant=one"
             config.asr.alibaba_audio3.endpoint,
             "ws://127.0.0.1:8123/proxy/inference?tenant=one"
         );
-        assert_eq!(
-            config.asr.alibaba_audio3.native_endpoint,
-            "http://127.0.0.1:8123/api/v1/services/aigc/multimodal-generation/generation"
-        );
+        assert_eq!(config.asr.active_model_label(), AUDIO3_MESSAGE_MODEL);
     }
 
     #[test]
@@ -2250,14 +2071,9 @@ native_model = "native-model"
         assert!(!audio3.language_hints_enabled);
         assert!(!audio3.heartbeat_enabled);
         assert_eq!(audio3.recognition_preset, Audio3RecognitionPreset::Standard);
-        assert!(!audio3.multi_threshold_mode_enabled);
         assert_eq!(audio3.speech_noise_threshold, None);
         assert!(audio3.vocabulary.is_empty());
-        assert_eq!(
-            audio3.native_final_pass_mode,
-            NativeFinalPassMode::StreamingOnly
-        );
-        assert_eq!(audio3.native_timeout_ms, 20_000);
+        assert_eq!(audio3.model, "streaming-model");
     }
 
     #[test]
@@ -2299,58 +2115,32 @@ native_timeout_ms = 20000
         assert!(!audio3.language_hints_enabled);
         assert!(!audio3.heartbeat_enabled);
         assert_eq!(audio3.recognition_preset, Audio3RecognitionPreset::Standard);
-        assert!(!audio3.multi_threshold_mode_enabled);
+        assert_eq!(audio3.model, AUDIO3_MESSAGE_MODEL);
         assert_eq!(audio3.speech_noise_threshold, None);
         assert!(audio3.vocabulary.is_empty());
     }
 
     #[test]
-    fn audio3_recognition_presets_resolve_exact_candidate_controls() {
+    fn audio3_recognition_presets_resolve_message_controls() {
         let mut audio3 = super::AlibabaAudio3Config::default();
-        for (preset, expected) in [
-            (
-                Audio3RecognitionPreset::Standard,
-                EffectiveAudio3RecognitionControls {
-                    max_sentence_silence_ms: 800,
-                    semantic_punctuation_enabled: false,
-                    multi_threshold_mode_enabled: false,
-                    speech_noise_threshold: None,
-                },
-            ),
-            (
-                Audio3RecognitionPreset::LowLatencyDictation,
-                EffectiveAudio3RecognitionControls {
-                    max_sentence_silence_ms: 400,
-                    semantic_punctuation_enabled: false,
-                    multi_threshold_mode_enabled: true,
-                    speech_noise_threshold: None,
-                },
-            ),
-            (
-                Audio3RecognitionPreset::LongForm,
-                EffectiveAudio3RecognitionControls {
-                    max_sentence_silence_ms: 1_300,
-                    semantic_punctuation_enabled: true,
-                    multi_threshold_mode_enabled: false,
-                    speech_noise_threshold: None,
-                },
-            ),
+        for (preset, silence) in [
+            (Audio3RecognitionPreset::Standard, 800),
+            (Audio3RecognitionPreset::LowLatencyDictation, 400),
+            (Audio3RecognitionPreset::LongForm, 1_300),
         ] {
             audio3.recognition_preset = preset;
-            assert_eq!(audio3.effective_recognition_controls(), expected);
+            let controls = audio3.effective_recognition_controls();
+            assert_eq!(controls.max_sentence_silence_ms, silence);
+            assert_eq!(controls.speech_noise_threshold, None);
         }
 
         audio3.recognition_preset = Audio3RecognitionPreset::Custom;
         audio3.max_sentence_silence_ms = 725;
-        audio3.semantic_punctuation_enabled = false;
-        audio3.multi_threshold_mode_enabled = true;
         audio3.speech_noise_threshold = Some(-0.25);
         assert_eq!(
             audio3.effective_recognition_controls(),
             EffectiveAudio3RecognitionControls {
                 max_sentence_silence_ms: 725,
-                semantic_punctuation_enabled: false,
-                multi_threshold_mode_enabled: true,
                 speech_noise_threshold: Some(-0.25),
             }
         );
@@ -2370,8 +2160,6 @@ native_timeout_ms = 20000
 
         for value in [
             serde_json::json!({"max_sentence_silence_ms": 801}),
-            serde_json::json!({"semantic_punctuation_enabled": true}),
-            serde_json::json!({"multi_threshold_mode_enabled": true}),
             serde_json::json!({"speech_noise_threshold": 0.0}),
         ] {
             let migrated: super::AlibabaAudio3Config = serde_json::from_value(value).unwrap();
@@ -2386,8 +2174,6 @@ native_timeout_ms = 20000
 
         config.asr.alibaba_audio3.recognition_preset = Audio3RecognitionPreset::Standard;
         config.asr.alibaba_audio3.max_sentence_silence_ms = 333;
-        config.asr.alibaba_audio3.semantic_punctuation_enabled = true;
-        config.asr.alibaba_audio3.multi_threshold_mode_enabled = true;
         config.asr.alibaba_audio3.speech_noise_threshold = Some(1.5);
         config
             .validate()
@@ -2396,8 +2182,6 @@ native_timeout_ms = 20000
             config.asr.alibaba_audio3.effective_recognition_controls(),
             EffectiveAudio3RecognitionControls {
                 max_sentence_silence_ms: 800,
-                semantic_punctuation_enabled: false,
-                multi_threshold_mode_enabled: false,
                 speech_noise_threshold: None,
             }
         );
@@ -2416,8 +2200,6 @@ native_timeout_ms = 20000
             Audio3RecognitionPreset::Standard
         );
         assert_eq!(round_trip.asr.alibaba_audio3.max_sentence_silence_ms, 333);
-        assert!(round_trip.asr.alibaba_audio3.semantic_punctuation_enabled);
-        assert!(round_trip.asr.alibaba_audio3.multi_threshold_mode_enabled);
         assert_eq!(
             round_trip.asr.alibaba_audio3.speech_noise_threshold,
             Some(1.5)
@@ -2432,130 +2214,6 @@ native_timeout_ms = 20000
             }))
             .is_err()
         );
-    }
-
-    #[test]
-    fn audio3_native_final_pass_direct_serde_migrates_and_rejects_ambiguity() {
-        for (value, expected) in [
-            (serde_json::json!({}), NativeFinalPassMode::StreamingOnly),
-            (
-                serde_json::json!({"native_final_pass_enabled": false}),
-                NativeFinalPassMode::StreamingOnly,
-            ),
-            (
-                serde_json::json!({"native_final_pass_enabled": true}),
-                NativeFinalPassMode::Always,
-            ),
-            (
-                serde_json::json!({"native_final_pass_mode": "adaptive"}),
-                NativeFinalPassMode::Adaptive,
-            ),
-            (
-                serde_json::json!({
-                    "native_final_pass_mode": "streaming-only",
-                    "native_final_pass_enabled": false
-                }),
-                NativeFinalPassMode::StreamingOnly,
-            ),
-            (
-                serde_json::json!({
-                    "native_final_pass_mode": "always",
-                    "native_final_pass_enabled": true
-                }),
-                NativeFinalPassMode::Always,
-            ),
-        ] {
-            let config: super::AlibabaAudio3Config = serde_json::from_value(value).unwrap();
-            assert_eq!(config.native_final_pass_mode, expected);
-            let serialized = serde_json::to_value(config).unwrap();
-            assert_eq!(
-                serialized["native_final_pass_mode"],
-                serde_json::to_value(expected).unwrap()
-            );
-            assert!(serialized.get("native_final_pass_enabled").is_none());
-        }
-
-        for value in [
-            serde_json::json!({
-                "native_final_pass_mode": "always",
-                "native_final_pass_enabled": false
-            }),
-            serde_json::json!({
-                "native_final_pass_mode": "adaptive",
-                "native_final_pass_enabled": true
-            }),
-        ] {
-            let error = serde_json::from_value::<super::AlibabaAudio3Config>(value)
-                .expect_err("conflicting settings must fail")
-                .to_string();
-            assert!(error.contains("ambiguous Audio3 native final-pass configuration"));
-            assert!(!error.contains("true"));
-            assert!(!error.contains("false"));
-            assert!(!error.contains("adaptive"));
-            assert!(!error.contains("always"));
-        }
-    }
-
-    #[test]
-    fn config_store_migrates_legacy_audio3_native_final_pass_boolean() {
-        for (legacy, expected) in [
-            (false, NativeFinalPassMode::StreamingOnly),
-            (true, NativeFinalPassMode::Always),
-        ] {
-            let temp = tempfile::tempdir().unwrap();
-            let path = temp.path().join("config.toml");
-            let source = toml::to_string_pretty(&Config::default()).unwrap().replace(
-                "native_final_pass_mode = \"streaming-only\"",
-                &format!("native_final_pass_enabled = {legacy}"),
-            );
-            fs::write(&path, source).unwrap();
-            let loaded = ConfigStore::new(&path).load().unwrap().config;
-            assert_eq!(loaded.asr.alibaba_audio3.native_final_pass_mode, expected);
-
-            ConfigStore::new(&path).save(&loaded, None).unwrap();
-            let saved = fs::read_to_string(path).unwrap();
-            assert!(saved.contains(&format!(
-                "native_final_pass_mode = \"{}\"",
-                match expected {
-                    NativeFinalPassMode::StreamingOnly => "streaming-only",
-                    NativeFinalPassMode::Adaptive => "adaptive",
-                    NativeFinalPassMode::Always => "always",
-                }
-            )));
-            assert!(!saved.contains("native_final_pass_enabled"));
-        }
-    }
-
-    #[test]
-    fn config_store_accepts_consistent_dual_audio3_fields_and_rejects_conflicts() {
-        for (mode, legacy, accepted) in [
-            ("streaming-only", false, true),
-            ("always", true, true),
-            ("adaptive", false, false),
-            ("always", false, false),
-        ] {
-            let temp = tempfile::tempdir().unwrap();
-            let path = temp.path().join("config.toml");
-            let source = toml::to_string_pretty(&Config::default()).unwrap().replace(
-                "native_final_pass_mode = \"streaming-only\"",
-                &format!(
-                    "native_final_pass_mode = \"{mode}\"\nnative_final_pass_enabled = {legacy}"
-                ),
-            );
-            fs::write(&path, source).unwrap();
-            let result = ConfigStore::new(path).load();
-            if accepted {
-                assert!(result.is_ok(), "consistent dual fields must load");
-            } else {
-                let message = format!(
-                    "{:#}",
-                    result.expect_err("conflicting dual fields must fail")
-                );
-                assert!(message.contains("ambiguous Audio3 native final-pass configuration"));
-                assert!(!message.contains(mode));
-                assert!(!message.contains(&legacy.to_string()));
-            }
-        }
     }
 
     #[test]
@@ -2697,22 +2355,12 @@ native_timeout_ms = 20000
             endpoint_mode: Audio3EndpointMode::Regional,
             ..Default::default()
         };
-        for (region, streaming, native) in [
-            (
-                Audio3Region::Beijing,
-                AUDIO3_BEIJING_STREAMING_ENDPOINT,
-                AUDIO3_BEIJING_NATIVE_ENDPOINT,
-            ),
-            (
-                Audio3Region::Singapore,
-                AUDIO3_SINGAPORE_STREAMING_ENDPOINT,
-                AUDIO3_SINGAPORE_NATIVE_ENDPOINT,
-            ),
+        for (region, streaming) in [
+            (Audio3Region::Beijing, AUDIO3_BEIJING_STREAMING_ENDPOINT),
+            (Audio3Region::Singapore, AUDIO3_SINGAPORE_STREAMING_ENDPOINT),
         ] {
             audio3.region = region;
-            let resolved = audio3.resolve_endpoints().unwrap();
-            assert_eq!(resolved.streaming(), streaming);
-            assert_eq!(resolved.native(), native);
+            assert_eq!(audio3.streaming_endpoint().unwrap(), streaming);
         }
     }
 
@@ -2721,7 +2369,6 @@ native_timeout_ms = 20000
         let mut config = Config::default();
         config.asr.alibaba_audio3.workspace_id = "llm-test".into();
         config.asr.alibaba_audio3.endpoint = "dormant streaming bytes".into();
-        config.asr.alibaba_audio3.native_endpoint = "dormant native bytes".into();
         config.llm.enabled = true;
         config.llm.model = "test-model".into();
         config.llm.credential_id = "alibaba-api-key".into();
@@ -2735,14 +2382,9 @@ native_timeout_ms = 20000
             config.validate().unwrap();
             config.validate_workspace_selection().unwrap();
             let host = format!("llm-test.{id}.maas.aliyuncs.com");
-            let endpoints = config.asr.alibaba_audio3.resolve_endpoints().unwrap();
             assert_eq!(
-                endpoints.streaming(),
+                config.asr.alibaba_audio3.streaming_endpoint().unwrap(),
                 format!("wss://{host}/api-ws/v1/inference")
-            );
-            assert_eq!(
-                endpoints.native(),
-                format!("https://{host}/api/v1/services/aigc/multimodal-generation/generation")
             );
             assert_eq!(
                 config.resolve_llm_base_url().unwrap(),
@@ -2770,9 +2412,8 @@ native_timeout_ms = 20000
             config
                 .asr
                 .alibaba_audio3
-                .resolve_endpoints()
+                .streaming_endpoint()
                 .unwrap()
-                .streaming()
                 .contains("llm-other.")
         );
         assert_eq!(config.llm.api_base_url, "dormant LLM bytes");
@@ -2805,13 +2446,14 @@ native_timeout_ms = 20000
                 assert!(!format!("{error:?}").contains(id));
                 assert!(config.validate().is_err());
             }
-            assert!(config.asr.alibaba_audio3.resolve_endpoints().is_err());
+            assert!(config.asr.alibaba_audio3.streaming_endpoint().is_err());
             assert!(config.resolve_llm_base_url().is_err());
         }
         config.asr.alibaba_audio3.workspace_id = "x".repeat(64);
         assert!(config.validate_workspace_selection().is_err());
         config.asr.alibaba_audio3.workspace_id = "x".repeat(63);
         config.validate_workspace_selection().unwrap();
+        config.asr.provider = AsrProvider::LocalCli;
         config.llm.credential_id = "openrouter-api-key".into();
         assert!(
             config
@@ -2879,12 +2521,7 @@ native_timeout_ms = 20000
                 Audio3EndpointMode::Regional
             );
             assert_eq!(
-                loaded
-                    .asr
-                    .alibaba_audio3
-                    .resolve_endpoints()
-                    .unwrap()
-                    .streaming(),
+                loaded.asr.alibaba_audio3.streaming_endpoint().unwrap(),
                 AUDIO3_BEIJING_STREAMING_ENDPOINT
             );
         }
@@ -2917,7 +2554,7 @@ native_timeout_ms = 20000
             assert_eq!(migrated.endpoint_mode, Audio3EndpointMode::Regional);
             assert_eq!(migrated.region, region);
             assert_eq!(migrated.endpoint, streaming);
-            assert_eq!(migrated.native_endpoint, native);
+            assert_eq!(migrated.streaming_endpoint().unwrap(), streaming);
         }
 
         let custom_pairs = [
@@ -2956,10 +2593,7 @@ native_timeout_ms = 20000
             assert_eq!(migrated.endpoint_mode, Audio3EndpointMode::Custom);
             assert_eq!(migrated.region, Audio3Region::Beijing);
             assert_eq!(migrated.endpoint, streaming);
-            assert_eq!(migrated.native_endpoint, native);
-            let resolved = migrated.resolve_endpoints().unwrap();
-            assert_eq!(resolved.streaming(), streaming);
-            assert_eq!(resolved.native(), native);
+            assert_eq!(migrated.streaming_endpoint().unwrap(), streaming);
         }
     }
 
@@ -2974,10 +2608,8 @@ native_timeout_ms = 20000
             "native_endpoint": custom_native
         }))
         .unwrap();
-        let resolved = custom.resolve_endpoints().unwrap();
         assert_eq!(custom.region, Audio3Region::Singapore);
-        assert_eq!(resolved.streaming(), custom_streaming);
-        assert_eq!(resolved.native(), custom_native);
+        assert_eq!(custom.streaming_endpoint().unwrap(), custom_streaming);
 
         let regional: super::AlibabaAudio3Config = serde_json::from_value(serde_json::json!({
             "region": "singapore",
@@ -2988,7 +2620,7 @@ native_timeout_ms = 20000
         assert_eq!(regional.endpoint_mode, Audio3EndpointMode::Regional);
         assert_eq!(regional.region, Audio3Region::Singapore);
         assert_eq!(
-            regional.resolve_endpoints().unwrap().streaming(),
+            regional.streaming_endpoint().unwrap(),
             AUDIO3_SINGAPORE_STREAMING_ENDPOINT
         );
     }
@@ -2999,9 +2631,10 @@ native_timeout_ms = 20000
         let audio3: super::AlibabaAudio3Config = toml::from_str(source).unwrap();
         let serialized = toml::to_string(&audio3).unwrap();
         assert!(serialized.contains("workspace_id = \"private-route-sentinel\""));
-        let resolved = audio3.resolve_endpoints().unwrap();
-        assert_eq!(resolved.streaming(), AUDIO3_SINGAPORE_STREAMING_ENDPOINT);
-        assert_eq!(resolved.native(), AUDIO3_SINGAPORE_NATIVE_ENDPOINT);
+        assert_eq!(
+            audio3.streaming_endpoint().unwrap(),
+            AUDIO3_SINGAPORE_STREAMING_ENDPOINT
+        );
     }
 
     #[test]
@@ -3011,7 +2644,6 @@ native_timeout_ms = 20000
         config.asr.alibaba_audio3.endpoint_mode = Audio3EndpointMode::Regional;
 
         config.asr.alibaba_audio3.endpoint = "not a URL".into();
-        config.asr.alibaba_audio3.native_endpoint = "also not a URL".into();
         config
             .validate()
             .expect("regional mode does not validate dormant custom URLs");
@@ -3019,14 +2651,8 @@ native_timeout_ms = 20000
         config.asr.alibaba_audio3.endpoint_mode = Audio3EndpointMode::Custom;
         let error = config.validate().expect_err("custom URLs are active");
         assert!(error.fields.contains_key("asr.alibaba_audio3.endpoint"));
-        assert!(
-            error
-                .fields
-                .contains_key("asr.alibaba_audio3.native_endpoint")
-        );
 
         config.asr.alibaba_audio3.endpoint = "ws://provider.example/ws".into();
-        config.asr.alibaba_audio3.native_endpoint = "http://provider.example/native".into();
         let error = config
             .validate()
             .expect_err("custom remote plaintext remains forbidden");
@@ -3034,13 +2660,8 @@ native_timeout_ms = 20000
             error.fields["asr.alibaba_audio3.endpoint"],
             "must use transport encryption unless the host is loopback"
         );
-        assert_eq!(
-            error.fields["asr.alibaba_audio3.native_endpoint"],
-            "must use transport encryption unless the host is loopback"
-        );
 
         config.asr.alibaba_audio3.endpoint = "ws://127.0.0.1:8123/ws".into();
-        config.asr.alibaba_audio3.native_endpoint = "http://localhost:8124/native".into();
         config
             .validate()
             .expect("custom loopback plaintext remains available for tests");

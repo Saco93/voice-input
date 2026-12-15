@@ -21,12 +21,17 @@ pub struct CredentialStatus {
     pub configured: bool,
 }
 
-pub fn apply_runtime_credentials(config: &mut Config) -> Result<()> {
+pub fn apply_asr_credential(config: &mut Config) -> Result<()> {
     config.asr.alibaba_audio3.api_key = resolve(
         ALIBABA_CREDENTIAL_ID,
         "VOICE_INPUT_ALIBABA_API_KEY",
         &config.asr.alibaba_audio3.api_key,
     )?;
+    Ok(())
+}
+
+pub fn apply_runtime_credentials(config: &mut Config) -> Result<()> {
+    apply_asr_credential(config)?;
     config.llm.api_key = match config.llm.credential_id.as_str() {
         ALIBABA_CREDENTIAL_ID => config.asr.alibaba_audio3.api_key.clone(),
         OPENROUTER_CREDENTIAL_ID => resolve(

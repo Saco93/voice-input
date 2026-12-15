@@ -53,10 +53,11 @@ SettingsPage {
     }
 
     title: "Refinement"
-    description: "Optionally refine recognized transcripts with an LLM."
+    description: root.controller.audio3MessageMode ? "Message includes built-in text refinement; no separate LLM is used." : "Optionally refine Local CLI transcripts with an LLM."
 
     SettingsGrid {
         SectionCard {
+            visible: !root.controller.audio3MessageMode
             theme: root.theme
             title: "Refinement"
 
@@ -131,6 +132,7 @@ SettingsPage {
         }
 
         SectionCard {
+            visible: !root.controller.audio3MessageMode
             theme: root.theme
             title: "Credential"
             description: "The replacement is sent only to the backend and is never copied into the draft."
@@ -178,7 +180,7 @@ SettingsPage {
                 theme: root.theme
                 label: "Use Pi/Codex session terminology"
                 checked: root.controller.value("llm.agent_context_enabled", false)
-                help: "At dictation start, locally extract rare-first terminology for Audio3 Session Context and Refine."
+                help: root.controller.audio3MessageMode ? "At dictation start, locally extract rare-first terminology for the Message recognition session." : "At dictation start, locally extract rare-first terminology for LLM refinement."
                 enabled: !root.controller.busy
                 onToggled: (checked) => {
                     return root.controller.setValue("llm.agent_context_enabled", checked);
@@ -188,6 +190,7 @@ SettingsPage {
         }
 
         SectionCard {
+            visible: !root.controller.audio3MessageMode
             theme: root.theme
             title: "Test refinement"
             description: "Test the current LLM draft, shared Alibaba region and Workspace ID, and credential without saving."
@@ -195,7 +198,7 @@ SettingsPage {
             AppButton {
                 theme: root.theme
                 text: root.controller.testing ? "Testing…" : "Test LLM"
-                enabled: !root.controller.busy
+                enabled: !root.controller.busy && !root.controller.audio3MessageMode
                 onClicked: root.controller.testLlm()
             }
 
@@ -207,10 +210,11 @@ SettingsPage {
         id: refinementAdvanced
 
         theme: root.theme
-        description: "Endpoint, timeout, provider ordering, and context limits."
+        description: root.controller.audio3MessageMode ? "Session terminology budget." : "Endpoint, timeout, provider ordering, and context limits."
 
         SettingsGrid {
             SectionCard {
+                visible: !root.controller.audio3MessageMode
                 theme: root.theme
                 title: "Provider settings"
 

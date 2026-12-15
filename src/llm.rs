@@ -349,7 +349,7 @@ fn refine_once(
     Ok(refined)
 }
 
-fn normalize_refined_output(category: RefinementCategory, refined: &str) -> String {
+pub(crate) fn normalize_refined_output(category: RefinementCategory, refined: &str) -> String {
     let mut collapsed = String::with_capacity(refined.len());
 
     for raw_line in refined.lines() {

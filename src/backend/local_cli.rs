@@ -63,36 +63,36 @@ impl AsrBackend for LocalCliBackend {
             join,
         })
     }
+}
 
-    fn transcribe_file(&self, config: &Config, wav_path: &Path) -> Result<String> {
-        let mut command = Command::new(&config.asr.backend_command);
-        if !config.asr.engine.trim().is_empty() {
-            command.arg("--engine").arg(&config.asr.engine);
-        }
-        if !config.asr.model.trim().is_empty() {
-            command.arg("--model").arg(&config.asr.model);
-        }
-
-        command
-            .arg("--language")
-            .arg(config.asr.language.asr_code())
-            .arg("transcribe")
-            .arg(wav_path);
-
-        let output = run_command_with_timeout(&mut command, local_backend_timeout(config))
-            .with_context(|| format!("failed to run backend `{}`", config.asr.backend_command))?;
-
-        if !output.status.success() {
-            return Err(failed_backend_output(&output));
-        }
-
-        let transcript = extract_transcript(&String::from_utf8_lossy(&output.stdout));
-        if transcript.is_empty() {
-            return Err(EmptyTranscriptError.into());
-        }
-
-        apply_script_conversion(config.asr.language, &transcript)
+pub(super) fn transcribe_file(config: &Config, wav_path: &Path) -> Result<String> {
+    let mut command = Command::new(&config.asr.backend_command);
+    if !config.asr.engine.trim().is_empty() {
+        command.arg("--engine").arg(&config.asr.engine);
     }
+    if !config.asr.model.trim().is_empty() {
+        command.arg("--model").arg(&config.asr.model);
+    }
+
+    command
+        .arg("--language")
+        .arg(config.asr.language.asr_code())
+        .arg("transcribe")
+        .arg(wav_path);
+
+    let output = run_command_with_timeout(&mut command, local_backend_timeout(config))
+        .with_context(|| format!("failed to run backend `{}`", config.asr.backend_command))?;
+
+    if !output.status.success() {
+        return Err(failed_backend_output(&output));
+    }
+
+    let transcript = extract_transcript(&String::from_utf8_lossy(&output.stdout));
+    if transcript.is_empty() {
+        return Err(EmptyTranscriptError.into());
+    }
+
+    apply_script_conversion(config.asr.language, &transcript)
 }
 
 fn failed_backend_output(output: &Output) -> anyhow::Error {

@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fmt,
     net::{TcpStream, ToSocketAddrs},
     sync::{
@@ -529,6 +529,9 @@ fn start_task<S: SocketIo, C: DeadlineClock>(
         return Ok(false);
     }
     let audio3 = &config.asr.alibaba_audio3;
+    if spec.sample_rate_hz != 16_000 {
+        bail!("Qwen-Audio-3 Message requires 16000 Hz audio");
+    }
     let recognition = audio3.effective_recognition_controls();
     socket
         .send_message(Message::Text(
@@ -639,7 +642,7 @@ fn run_active_attempt<S: SocketIo, C: DeadlineClock, P: ReplayPacer>(
 ) -> Result<ActiveAttemptOutcome> {
     let mut finish_sent = false;
     let mut finalize_deadline = None;
-    let mut assembler = TranscriptAssembler::default();
+    let mut assembler = MessageTranscriptAssembler::default();
     let mut audio_packet_count = 0_u64;
     let mut audio_sample_count = 0_u64;
     let mut max_audio_queue_delay_ms = 0_u64;
@@ -745,27 +748,26 @@ fn run_active_attempt<S: SocketIo, C: DeadlineClock, P: ReplayPacer>(
                         }
                         ServerEvent::ResultGenerated {
                             text,
+                            sentence_id,
                             sentence_final,
                             timestamp_summary,
                         } => {
                             let _ = event_tx.send(AsrEvent::TimestampDiagnostics {
                                 delta: timestamp_summary.into(),
                             });
-                            if sentence_final {
-                                let text = assembler.apply_segment_final(text);
-                                if !text.is_empty() {
-                                    let _ = event_tx.send(AsrEvent::SegmentFinal { text });
-                                }
-                            } else {
-                                let (committed, unstable) = assembler.apply_partial(text);
-                                let _ = event_tx.send(AsrEvent::Partial {
-                                    committed,
-                                    unstable,
-                                });
+                            let update = assembler
+                                .apply_result(sentence_id, text, sentence_final)
+                                .inspect_err(|_| {
+                                    let _ = event_tx.send(AsrEvent::Error {
+                                        kind: FailureKind::Protocol,
+                                    });
+                                })?;
+                            if let Some(update) = update {
+                                let _ = event_tx.send(update);
                             }
                         }
-                        ServerEvent::TaskFinished { text } => {
-                            let final_text = assembler.finish(text);
+                        ServerEvent::TaskFinished => {
+                            let final_text = assembler.finish();
                             if !final_text.is_empty() {
                                 let _ = event_tx.send(AsrEvent::Final { text: final_text });
                             }
@@ -825,205 +827,40 @@ fn run_established_socket<S: SocketIo, C: DeadlineClock>(
         abort_flag,
         event_tx,
     } = session;
-    let audio3 = &config.asr.alibaba_audio3;
-    let recognition = audio3.effective_recognition_controls();
-    send_json(
-        socket,
-        run_task_envelope(
-            task_id,
-            &audio3.model,
-            spec,
-            Audio3RequestControls {
-                language: config.asr.language,
-                language_hints_enabled: audio3.language_hints_enabled,
-                heartbeat_enabled: audio3.heartbeat_enabled,
-                recognition,
-                vocabulary: &audio3.vocabulary,
-                session_context: None,
-            },
-        ),
-    )?;
-    await_task_started(
+    if !start_task(
         socket,
         clock,
+        config,
+        spec,
+        None,
         task_id,
         startup_deadline,
         abort_flag,
         event_tx,
-    )?;
-
-    if abort_flag.load(Ordering::SeqCst) {
-        let _ = socket.close_socket();
+        None,
+    )? {
         return Ok(());
     }
     let _ = event_tx.send(AsrEvent::Ready);
-
-    let mut finish_sent = false;
-    let mut finalize_deadline = None;
-    let mut assembler = TranscriptAssembler::default();
-    let mut audio_packet_count = 0_u64;
-    let mut audio_sample_count = 0_u64;
-    let mut max_audio_queue_delay_ms = 0_u64;
-    let mut last_audio_queue_delay_ms = 0_u64;
-
-    loop {
-        if abort_flag.load(Ordering::SeqCst) {
-            let _ = socket.close_socket();
-            return Ok(());
-        }
-
-        if !finish_sent {
-            for _ in 0..MAX_CONTROLS_PER_TICK {
-                match control_rx.try_recv() {
-                    Ok(AsrControl::AppendPcm16 {
-                        samples,
-                        enqueued_at,
-                    }) => {
-                        let queue_delay_ms = duration_ms(enqueued_at.elapsed());
-                        socket
-                            .send_message(Message::Binary(pcm16_le_bytes(&samples)))
-                            .context("failed to send Qwen-Audio-3 PCM")?;
-                        audio_packet_count = audio_packet_count.saturating_add(1);
-                        audio_sample_count = audio_sample_count
-                            .saturating_add(u64::try_from(samples.len()).unwrap_or(u64::MAX));
-                        max_audio_queue_delay_ms = max_audio_queue_delay_ms.max(queue_delay_ms);
-                        last_audio_queue_delay_ms = queue_delay_ms;
-                    }
-                    Ok(AsrControl::Finish) => {
-                        send_json(socket, finish_task_envelope(task_id))?;
-                        let _ = event_tx.send(AsrEvent::AudioDeliveryCompleted {
-                            packet_count: audio_packet_count,
-                            sample_count: audio_sample_count,
-                            max_queue_delay_ms: max_audio_queue_delay_ms,
-                            last_queue_delay_ms: last_audio_queue_delay_ms,
-                        });
-                        finish_sent = true;
-                        finalize_deadline =
-                            Some(clock.deadline_after(Duration::from_millis(
-                                config.asr.finalize_timeout_ms,
-                            )));
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        bail!("Qwen-Audio-3 control channel disconnected before finish")
-                    }
-                }
-            }
-        }
-
-        match socket.read_message() {
-            Ok(Message::Close(_)) => {
-                bail!("Qwen-Audio-3 websocket closed before task completion")
-            }
-            Ok(message) => {
-                if let Some(event) = parse_server_event(message, task_id)? {
-                    match event {
-                        ServerEvent::TaskStarted => {
-                            bail!("Qwen-Audio-3 server sent duplicate task-started event")
-                        }
-                        ServerEvent::ResultGenerated {
-                            text,
-                            sentence_final,
-                            timestamp_summary,
-                        } => {
-                            let _ = event_tx.send(AsrEvent::TimestampDiagnostics {
-                                delta: timestamp_summary.into(),
-                            });
-                            if sentence_final {
-                                let text = assembler.apply_segment_final(text);
-                                if !text.is_empty() {
-                                    let _ = event_tx.send(AsrEvent::SegmentFinal { text });
-                                }
-                            } else {
-                                let (committed, unstable) = assembler.apply_partial(text);
-                                let _ = event_tx.send(AsrEvent::Partial {
-                                    committed,
-                                    unstable,
-                                });
-                            }
-                        }
-                        ServerEvent::TaskFinished { text } => {
-                            let final_text = assembler.finish(text);
-                            if !final_text.is_empty() {
-                                let _ = event_tx.send(AsrEvent::Final { text: final_text });
-                            }
-                            let _ = event_tx.send(AsrEvent::Finished);
-                            let _ = socket.close_socket();
-                            return Ok(());
-                        }
-                        ServerEvent::TaskFailed {
-                            kind,
-                            provider_error_code,
-                        } => {
-                            return report_task_failure(event_tx, kind, provider_error_code);
-                        }
-                    }
-                }
-            }
-            Err(error) if socket_error_is_retryable(&error) => {}
-            Err(error)
-                if matches!(
-                    error.as_ref(),
-                    tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed
-                ) =>
-            {
-                bail!("Qwen-Audio-3 connection closed before task completion")
-            }
-            Err(error) => return Err(error).context("failed to read Qwen-Audio-3 websocket"),
-        }
-
-        if finalize_deadline.is_some_and(|deadline| clock.is_expired(deadline)) {
-            let _ = socket.close_socket();
-            bail!("Qwen-Audio-3 finalization timed out");
-        }
-    }
-}
-
-#[cfg(test)]
-fn await_task_started<S: SocketIo, C: DeadlineClock>(
-    socket: &mut S,
-    clock: &C,
-    task_id: &str,
-    deadline: C::Deadline,
-    abort_flag: &AtomicBool,
-    event_tx: &mpsc::Sender<AsrEvent>,
-) -> Result<()> {
-    loop {
-        if abort_flag.load(Ordering::SeqCst) {
-            let _ = socket.close_socket();
-            return Ok(());
-        }
-        if clock.is_expired(deadline) {
-            let _ = socket.close_socket();
-            bail!("Qwen-Audio-3 task-started timed out");
-        }
-
-        match socket.read_message() {
-            Ok(Message::Close(_)) => {
-                bail!("Qwen-Audio-3 websocket closed before task-started")
-            }
-            Ok(message) => match parse_server_event(message, task_id)? {
-                Some(ServerEvent::TaskStarted) => return Ok(()),
-                Some(ServerEvent::TaskFailed {
-                    kind,
-                    provider_error_code,
-                }) => {
-                    return report_task_failure(event_tx, kind, provider_error_code);
-                }
-                Some(_) => bail!("Qwen-Audio-3 server event arrived before task-started"),
-                None => {}
-            },
-            Err(error) if socket_error_is_retryable(&error) => {}
-            Err(error)
-                if matches!(
-                    error.as_ref(),
-                    tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed
-                ) =>
-            {
-                bail!("Qwen-Audio-3 connection closed before task-started")
-            }
-            Err(error) => return Err(error).context("failed to read Qwen-Audio-3 websocket"),
+    match run_active_attempt(
+        socket,
+        clock,
+        config,
+        spec,
+        task_id,
+        &control_rx,
+        abort_flag,
+        event_tx,
+        &mut VecDeque::new(),
+        &mut false,
+        None,
+        false,
+        &mut ProductionReplayPacer,
+        &mut ReconnectAggregate::default(),
+    )? {
+        ActiveAttemptOutcome::Completed | ActiveAttemptOutcome::Cancelled => Ok(()),
+        ActiveAttemptOutcome::Disconnected { .. } => {
+            bail!("Qwen-Audio-3 websocket closed before task completion")
         }
     }
 }
@@ -1053,11 +890,6 @@ fn socket_error_is_disconnect(error: &tungstenite::Error) -> bool {
                     | std::io::ErrorKind::NotConnected
             )
     )
-}
-
-#[cfg(test)]
-fn socket_error_is_retryable(error: &tungstenite::Error) -> bool {
-    socket_error_is_polling(error)
 }
 
 fn report_task_failure(
@@ -1091,8 +923,8 @@ fn websocket_request_for_config(
     audio3: &AlibabaAudio3Config,
     api_key: &str,
 ) -> Result<tungstenite::http::Request<()>> {
-    let endpoints = audio3.resolve_endpoints()?;
-    websocket_request(endpoints.streaming(), api_key)
+    let endpoint = audio3.streaming_endpoint()?;
+    websocket_request(&endpoint, api_key)
 }
 
 fn websocket_request(endpoint: &str, api_key: &str) -> Result<tungstenite::http::Request<()>> {
@@ -1176,13 +1008,6 @@ fn configure_socket(stream: &mut MaybeTlsStream<TcpStream>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-fn send_json(socket: &mut impl SocketIo, payload: Value) -> Result<()> {
-    socket
-        .send_message(Message::Text(payload.to_string()))
-        .context("failed to send Qwen-Audio-3 websocket event")
-}
-
 struct Audio3RequestControls<'a> {
     language: Language,
     language_hints_enabled: bool,
@@ -1223,13 +1048,11 @@ fn run_task_envelope(
                 "sample_rate": spec.sample_rate_hz,
                 "heartbeat": heartbeat_enabled,
                 "max_sentence_silence": recognition.max_sentence_silence_ms,
-                "semantic_punctuation_enabled": recognition.semantic_punctuation_enabled
+                "intermediate_result_enabled": true,
+                "disfluency_removal_enabled": true
             }
         }
     });
-    if recognition.multi_threshold_mode_enabled {
-        envelope["payload"]["parameters"]["multi_threshold_mode_enabled"] = json!(true);
-    }
     if let Some(threshold) = recognition.speech_noise_threshold {
         envelope["payload"]["parameters"]["speech_noise_threshold"] = json!(threshold);
     }
@@ -1318,12 +1141,11 @@ enum ServerEvent {
     TaskStarted,
     ResultGenerated {
         text: String,
+        sentence_id: Option<u64>,
         sentence_final: bool,
         timestamp_summary: Audio3TimestampSummary,
     },
-    TaskFinished {
-        text: Option<String>,
-    },
+    TaskFinished,
     TaskFailed {
         kind: FailureKind,
         provider_error_code: Option<ProviderErrorCode>,
@@ -1358,10 +1180,8 @@ struct BorrowedResultPayload<'a> {
 
 #[derive(Deserialize)]
 struct BorrowedResultOutput<'a> {
-    #[serde(default, borrow)]
-    sentence: Option<BorrowedSentence<'a>>,
-    #[serde(default, borrow)]
-    text: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    sentence: BorrowedSentence<'a>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2038,19 +1858,14 @@ fn parse_server_event(message: Message, expected_task_id: &str) -> Result<Option
     match envelope.header.event.as_ref() {
         "task-started" => Ok(Some(ServerEvent::TaskStarted)),
         "result-generated" => parse_result_generated(&text),
-        "task-finished" | "task-failed" => {
+        "task-finished" => Ok(Some(ServerEvent::TaskFinished)),
+        "task-failed" => {
             let payload: Value =
                 serde_json::from_str(&text).context("failed to parse Qwen-Audio-3 server JSON")?;
-            if envelope.header.event == "task-finished" {
-                Ok(Some(ServerEvent::TaskFinished {
-                    text: extract_optional_text(&payload),
-                }))
-            } else {
-                Ok(Some(ServerEvent::TaskFailed {
-                    kind: provider_failure_kind(&payload),
-                    provider_error_code: provider_error_code(&payload),
-                }))
-            }
+            Ok(Some(ServerEvent::TaskFailed {
+                kind: provider_failure_kind(&payload),
+                provider_error_code: provider_error_code(&payload),
+            }))
         }
         _ => Ok(None),
     }
@@ -2059,43 +1874,26 @@ fn parse_server_event(message: Message, expected_task_id: &str) -> Result<Option
 fn parse_result_generated(text: &str) -> Result<Option<ServerEvent>> {
     let envelope: BorrowedResultEnvelope<'_> = serde_json::from_str(text)
         .map_err(|_| anyhow!("failed to parse Qwen-Audio-3 result-generated event"))?;
-    let output = envelope.payload.output;
-    if let Some(sentence) = output.sentence {
-        // Heartbeats are discarded before timestamp or transcript events are
-        // constructed. Their text and timing fields never enter telemetry.
-        if sentence.heartbeat {
-            return Ok(None);
-        }
-        let transcript = sentence
-            .text
-            .as_deref()
-            .ok_or_else(|| anyhow!("Qwen-Audio-3 result sentence is missing text"))?;
-        let timestamp_summary = sentence.timestamp_summary();
-        return Ok(Some(ServerEvent::ResultGenerated {
-            text: bounded(transcript, MAX_TRANSCRIPT_BYTES).to_string(),
-            sentence_final: sentence.sentence_final,
-            timestamp_summary,
-        }));
+    let sentence = envelope.payload.output.sentence;
+    // Heartbeats are discarded before timestamp or transcript events are
+    // constructed. Their text and timing fields never enter telemetry.
+    if sentence.heartbeat {
+        return Ok(None);
     }
-
-    let transcript = output
+    let transcript = sentence
         .text
         .as_deref()
-        .ok_or_else(|| anyhow!("Qwen-Audio-3 result is missing sentence/text"))?;
+        .ok_or_else(|| anyhow!("Qwen-Audio-3 result sentence is missing text"))?;
+    let timestamp_summary = sentence.timestamp_summary();
     Ok(Some(ServerEvent::ResultGenerated {
         text: bounded(transcript, MAX_TRANSCRIPT_BYTES).to_string(),
-        sentence_final: false,
-        timestamp_summary: Audio3TimestampSummary::default(),
+        sentence_id: match sentence.sentence_id {
+            NumericField::Integer(id) if id > 0 => Some(id),
+            _ => None,
+        },
+        sentence_final: sentence.sentence_final,
+        timestamp_summary,
     }))
-}
-
-fn extract_optional_text(payload: &Value) -> Option<String> {
-    let output = payload.pointer("/payload/output")?;
-    let text = output
-        .pointer("/sentence/text")
-        .or_else(|| output.get("text"))?
-        .as_str()?;
-    Some(bounded(text, MAX_TRANSCRIPT_BYTES).to_string())
 }
 
 fn provider_error_code(payload: &Value) -> Option<ProviderErrorCode> {
@@ -2146,32 +1944,86 @@ fn bounded(value: &str, maximum_bytes: usize) -> &str {
     &value[..boundary]
 }
 
-#[derive(Default)]
-struct TranscriptAssembler {
-    committed: String,
-    unstable: String,
+struct MessageSentence {
+    text: String,
+    finalized: bool,
 }
 
-impl TranscriptAssembler {
-    fn apply_partial(&mut self, text: String) -> (String, String) {
-        let remaining = MAX_TRANSCRIPT_BYTES.saturating_sub(self.committed.len());
-        self.unstable = bounded(&text, remaining).to_string();
-        (self.committed.clone(), self.unstable.clone())
-    }
+#[derive(Default)]
+struct MessageTranscriptAssembler {
+    sentences: BTreeMap<u64, MessageSentence>,
+    retained_bytes: usize,
+}
 
-    fn apply_segment_final(&mut self, text: String) -> String {
-        append_transcript_piece(&mut self.committed, &text);
-        self.unstable.clear();
-        self.committed.clone()
-    }
-
-    fn finish(&mut self, authoritative_text: Option<String>) -> String {
-        if let Some(text) = authoritative_text.filter(|text| !text.is_empty()) {
-            return text;
+impl MessageTranscriptAssembler {
+    fn apply_result(
+        &mut self,
+        sentence_id: Option<u64>,
+        text: String,
+        finalized: bool,
+    ) -> Result<Option<AsrEvent>> {
+        // Empty sentence-begin notifications must not erase an existing draft.
+        if text.is_empty() && !finalized {
+            return Ok(None);
         }
-        let unstable = std::mem::take(&mut self.unstable);
-        append_transcript_piece(&mut self.committed, &unstable);
-        self.committed.clone()
+        let id = sentence_id
+            .ok_or_else(|| anyhow!("Qwen-Audio-3 Message result is missing a valid sentence ID"))?;
+        let previous = self.sentences.get(&id);
+        if previous.is_some_and(|sentence| sentence.finalized && !finalized) {
+            return Ok(None);
+        }
+        // Charge even empty final sentences one byte so their deduplication
+        // records cannot grow without bound. Never allocate by sentence ID.
+        let previous_bytes = previous.map_or(0, |sentence| sentence.text.len().max(1));
+        let remaining = MAX_TRANSCRIPT_BYTES - (self.retained_bytes - previous_bytes);
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let text = bounded(&text, remaining);
+        if previous.is_some_and(|sentence| sentence.text == text && sentence.finalized == finalized)
+        {
+            return Ok(None);
+        }
+        self.retained_bytes = self.retained_bytes - previous_bytes + text.len().max(1);
+        self.sentences.insert(
+            id,
+            MessageSentence {
+                text: text.to_string(),
+                finalized,
+            },
+        );
+
+        let mut preview = String::new();
+        let mut committed_len = 0;
+        let mut has_partial = false;
+        for sentence in self.sentences.values() {
+            append_transcript_piece(&mut preview, &sentence.text);
+            has_partial |= !sentence.finalized;
+            if !has_partial {
+                committed_len = preview.len();
+            }
+        }
+        if has_partial {
+            let unstable = preview.split_off(committed_len);
+            Ok(Some(AsrEvent::Partial {
+                committed: preview,
+                unstable,
+            }))
+        } else {
+            Ok(Some(AsrEvent::SegmentFinal { text: preview }))
+        }
+    }
+
+    fn finish(&self) -> String {
+        let mut text = String::new();
+        for sentence in self
+            .sentences
+            .values()
+            .filter(|sentence| sentence.finalized)
+        {
+            append_transcript_piece(&mut text, &sentence.text);
+        }
+        text
     }
 }
 
@@ -2213,8 +2065,8 @@ mod tests {
         agent_context::Audio3SessionContext,
         backend::AsrEvent,
         config::{
-            AlibabaAudio3Config, Audio3EndpointMode, Audio3RecognitionPreset, Audio3Region,
-            Audio3VocabularyTerm, EffectiveAudio3RecognitionControls, Language,
+            AUDIO3_MESSAGE_MODEL, AlibabaAudio3Config, Audio3EndpointMode, Audio3RecognitionPreset,
+            Audio3Region, Audio3VocabularyTerm, EffectiveAudio3RecognitionControls, Language,
         },
         diagnostics::{FailureKind, ProviderErrorCode},
     };
@@ -2222,15 +2074,16 @@ mod tests {
     use super::{
         Audio3RequestControls, Audio3TimestampSummary, AudioSpec, BorrowedResultEnvelope,
         DeadlineClock, EstablishedSession, MAX_SERVER_MESSAGE_BYTES, MAX_TIMED_UNITS_PER_RESULT,
-        ReplayPacer, RetainedAudio, ServerEvent, SocketFactory, SocketIo, SocketResult,
-        TaskIdSource, TimestampDiagnosticsDelta, TranscriptAssembler, finish_task_envelope,
-        new_task_id, parse_server_event, pcm16_le_bytes, report_task_failure,
+        MAX_TRANSCRIPT_BYTES, MessageTranscriptAssembler, ReplayPacer, RetainedAudio, ServerEvent,
+        SocketFactory, SocketIo, SocketResult, TaskIdSource, TimestampDiagnosticsDelta,
+        finish_task_envelope, new_task_id, parse_server_event, pcm16_le_bytes, report_task_failure,
         run_established_socket, run_reconnect_driver, run_task_envelope,
         sanitize_websocket_handshake_failure, start_task, websocket_request,
         websocket_request_for_config,
     };
 
     const TASK_ID: &str = "0123456789abcdef0123456789abcdef";
+    const CUSTOM_MESSAGE_MODEL: &str = "proxy-message-asr";
     const HEARTBEAT_TEXT_SENTINEL: &str = "heartbeat-must-not-become-transcript";
     const LONG_IDLE_SECONDS: usize = 65;
     const SAMPLES_PER_PACKET: usize = 16_000;
@@ -2343,6 +2196,7 @@ mod tests {
             text,
             sentence_final,
             timestamp_summary,
+            ..
         } = event
         else {
             panic!("expected result-generated event");
@@ -2377,6 +2231,7 @@ mod tests {
             text,
             sentence_final,
             timestamp_summary,
+            ..
         } = event
         else {
             panic!("expected result-generated event");
@@ -2412,6 +2267,15 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(payload["header"]["action"], "run-task");
         assert_eq!(payload["payload"]["parameters"]["heartbeat"], true);
+        assert_eq!(payload["payload"]["parameters"]["sample_rate"], 16_000);
+        assert_eq!(
+            payload["payload"]["parameters"]["intermediate_result_enabled"],
+            true
+        );
+        assert_eq!(
+            payload["payload"]["parameters"]["disfluency_removal_enabled"],
+            true
+        );
     }
 
     type ScriptedLifecycle = (
@@ -2426,7 +2290,16 @@ mod tests {
         clock: ManualClock,
         abort_flag: Arc<AtomicBool>,
     ) -> ScriptedLifecycle {
+        spawn_scripted_lifecycle_for_model(clock, abort_flag, AUDIO3_MESSAGE_MODEL)
+    }
+
+    fn spawn_scripted_lifecycle_for_model(
+        clock: ManualClock,
+        abort_flag: Arc<AtomicBool>,
+        model: &str,
+    ) -> ScriptedLifecycle {
         let mut config = crate::config::Config::default();
+        config.asr.alibaba_audio3.model = model.into();
         config.asr.alibaba_audio3.heartbeat_enabled = true;
         config.asr.finalize_timeout_ms = FINALIZE_DEADLINE_MS;
         let (control_tx, control_rx) = mpsc::sync_channel(1);
@@ -2630,8 +2503,14 @@ mod tests {
 
     #[test]
     fn reconnect_replays_exact_prefix_to_distinct_task_and_only_replacement_final_survives() {
-        let mut config = crate::config::Config::default();
+        for model in [AUDIO3_MESSAGE_MODEL, CUSTOM_MESSAGE_MODEL] {
+            assert_reconnect_replays_exact_prefix(model);
+        }
+    }
 
+    fn assert_reconnect_replays_exact_prefix(model: &str) {
+        let mut config = crate::config::Config::default();
+        config.asr.alibaba_audio3.model = model.into();
         config.asr.alibaba_audio3.api_key = "test".into();
         let first_id = "11111111-1111-1111-1111-111111111111";
         let second_id = "22222222-2222-2222-2222-222222222222";
@@ -2671,6 +2550,15 @@ mod tests {
 
         let initial_run_task = sent_json(&sent_rx);
         assert_eq!(initial_run_task["header"]["task_id"], first_id);
+        assert_eq!(initial_run_task["payload"]["model"], model);
+        assert_eq!(
+            initial_run_task["payload"]["parameters"]["intermediate_result_enabled"],
+            true
+        );
+        assert_eq!(
+            initial_run_task["payload"]["parameters"]["disfluency_removal_enabled"],
+            true
+        );
         let initial_context = initial_run_task["payload"]["input"]["context"].clone();
         assert_eq!(initial_context, json!(two_round_context().messages));
         first_tx
@@ -2697,7 +2585,7 @@ mod tests {
             .send(ScriptRead::Message(task_event(
                 first_id,
                 "result-generated",
-                json!({"output": {"sentence": {"text": "old", "sentence_end": false}}}),
+                json!({"output": {"sentence": {"sentence_id": 1, "begin_time": 0, "end_time": null, "text": "old", "sentence_end": false}}}),
             )))
             .unwrap();
         assert!(matches!(
@@ -2706,6 +2594,19 @@ mod tests {
         ));
         assert!(
             matches!(event_rx.recv().unwrap(), AsrEvent::Partial { unstable, .. } if unstable == "old")
+        );
+        first_tx.send(ScriptRead::Message(task_event(
+            first_id,
+            "result-generated",
+            json!({"output": {"sentence": {"sentence_id": 2, "begin_time": 100, "end_time": 200, "text": "old final", "sentence_end": true}}}),
+        ))).unwrap();
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            AsrEvent::TimestampDiagnostics { .. }
+        ));
+        assert!(
+            matches!(event_rx.recv().unwrap(), AsrEvent::Partial { committed, unstable }
+            if committed.is_empty() && unstable == "old old final")
         );
         first_tx
             .send(ScriptRead::Disconnect(io::ErrorKind::ConnectionReset))
@@ -2724,6 +2625,11 @@ mod tests {
         ));
         let replacement_run_task = sent_json(&sent_rx);
         assert_eq!(replacement_run_task["header"]["task_id"], second_id);
+        assert_eq!(replacement_run_task["payload"]["model"], model);
+        assert_eq!(
+            replacement_run_task["payload"]["parameters"],
+            initial_run_task["payload"]["parameters"]
+        );
         assert_eq!(
             replacement_run_task["payload"]["input"]["context"],
             initial_context
@@ -2764,11 +2670,23 @@ mod tests {
                 event => panic!("unexpected event before audio completion: {event:?}"),
             }
         }
+        second_tx.send(ScriptRead::Message(task_event(
+            second_id,
+            "result-generated",
+            json!({"output": {"sentence": {"sentence_id": 1, "begin_time": 0, "end_time": 200, "text": "replacement", "sentence_end": true}}}),
+        ))).unwrap();
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            AsrEvent::TimestampDiagnostics { .. }
+        ));
+        assert!(
+            matches!(event_rx.recv().unwrap(), AsrEvent::SegmentFinal { text } if text == "replacement")
+        );
         second_tx
             .send(ScriptRead::Message(task_event(
                 second_id,
                 "task-finished",
-                json!({"output": {"text": "replacement"}}),
+                json!({"output": {}}),
             )))
             .unwrap();
         assert!(
@@ -3278,6 +3196,78 @@ mod tests {
     }
 
     #[test]
+    fn controls_are_bounded_fifo_and_finish_leaves_later_audio_queued() {
+        let config = crate::config::Config::default();
+        let mut retained = RetainedAudio::new(
+            &config,
+            AudioSpec {
+                sample_rate_hz: 16_000,
+            },
+        );
+        let (control_tx, control_rx) = mpsc::channel();
+        let samples: Vec<_> = (0..=super::MAX_CONTROLS_PER_TICK)
+            .map(|index| i16::try_from(index).unwrap())
+            .collect();
+        for sample in &samples {
+            control_tx
+                .send(crate::backend::AsrControl::append_pcm16(vec![*sample]))
+                .unwrap();
+        }
+        control_tx.send(crate::backend::AsrControl::Finish).unwrap();
+        control_tx
+            .send(crate::backend::AsrControl::append_pcm16(vec![99]))
+            .unwrap();
+        let mut pending = VecDeque::new();
+        let mut finish_requested = false;
+
+        super::drain_controls(
+            &control_rx,
+            &mut pending,
+            &mut finish_requested,
+            Some(&mut retained),
+        )
+        .unwrap();
+        assert_eq!(pending.len(), super::MAX_CONTROLS_PER_TICK);
+        assert!(!finish_requested);
+        super::drain_controls(
+            &control_rx,
+            &mut pending,
+            &mut finish_requested,
+            Some(&mut retained),
+        )
+        .unwrap();
+        assert!(finish_requested);
+        assert_eq!(
+            pending
+                .iter()
+                .map(|packet| packet.samples[0])
+                .collect::<Vec<_>>(),
+            samples
+        );
+        assert_eq!(
+            retained
+                .packets
+                .iter()
+                .map(|packet| packet.samples[0])
+                .collect::<Vec<_>>(),
+            samples
+        );
+        assert_eq!(retained.sample_count, samples.len());
+
+        super::drain_controls(
+            &control_rx,
+            &mut pending,
+            &mut finish_requested,
+            Some(&mut retained),
+        )
+        .unwrap();
+        assert_eq!(pending.len(), samples.len());
+        assert!(
+            matches!(control_rx.try_recv().unwrap(), crate::backend::AsrControl::AppendPcm16 { samples, .. } if samples == [99])
+        );
+    }
+
+    #[test]
     fn retained_audio_disables_without_evicting_prefix() {
         let mut config = crate::config::Config::default();
         config.audio.max_duration_secs = 1;
@@ -3530,16 +3520,317 @@ mod tests {
         read_tx
             .send(ScriptRead::Message(provider_event(
                 "task-finished",
-                json!({"output": {"text": "authoritative unchanged final"}}),
+                json!({"output": {"text": "ignored task output"}}),
             )))
             .unwrap();
         assert!(matches!(
             event_rx.recv().unwrap(),
-            AsrEvent::Final { text } if text == "authoritative unchanged final"
+            AsrEvent::Final { text } if text == "unchanged malformed-timing final"
         ));
         assert!(matches!(event_rx.recv().unwrap(), AsrEvent::Finished));
         expect_closed(&checkpoint_rx);
         join.join().unwrap().unwrap();
+    }
+
+    fn message_result(sentence_id: u64, text: &str, finalized: bool) -> Message {
+        let begin = (sentence_id - 1) * 100;
+        provider_event(
+            "result-generated",
+            json!({"output": {"sentence": {
+                "sentence_id": sentence_id,
+                "begin_time": begin,
+                "end_time": finalized.then_some(begin + 100),
+                "text": text,
+                "sentence_end": finalized,
+                "words": [{"begin_time": begin, "end_time": begin + 100, "text": text, "punctuation": ""}]
+            }}}),
+        )
+    }
+
+    #[test]
+    fn message_scripted_production_path_replaces_sentences_and_waits_for_post_stop_finals() {
+        let (control_tx, read_tx, checkpoint_rx, event_rx, join) =
+            spawn_scripted_lifecycle_for_model(
+                ManualClock::default(),
+                Arc::new(AtomicBool::new(false)),
+                AUDIO3_MESSAGE_MODEL,
+            );
+        start_scripted_lifecycle(&read_tx, &checkpoint_rx, &event_rx);
+        let empty_begin = provider_event(
+            "result-generated",
+            json!({"output": {"sentence": {
+                "sentence_id": 1, "begin_time": 0, "end_time": null,
+                "text": "", "sentence_begin": true, "sentence_end": false, "words": []
+            }}}),
+        );
+        let heartbeat = provider_event(
+            "result-generated",
+            json!({"output": {"sentence": {
+                "sentence_id": 0, "begin_time": 0, "end_time": null,
+                "text": HEARTBEAT_TEXT_SENTINEL, "heartbeat": true, "sentence_end": false
+            }}}),
+        );
+        for message in [
+            empty_begin.clone(),
+            message_result(1, "嗯打开", false),
+            message_result(1, "嗯打开设置", false),
+            message_result(1, "嗯打开设置", false),
+            heartbeat.clone(),
+            empty_begin,
+            message_result(1, "打开设置。", true),
+            message_result(1, "打开设置。", true),
+            message_result(1, "过期中间结果", false),
+            message_result(2, "然后保存", false),
+            message_result(2, "然后保存。", true),
+            message_result(1, "打开语音设置。", true),
+            message_result(2, "然后保存。", true),
+            message_result(3, "退出", false),
+        ] {
+            read_tx.send(ScriptRead::Message(message)).unwrap();
+            expect_read_waiting(&checkpoint_rx);
+        }
+
+        control_tx.send(crate::backend::AsrControl::Finish).unwrap();
+        read_tx.send(ScriptRead::WouldBlock).unwrap();
+        let Message::Text(finish) = expect_sent(&checkpoint_rx) else {
+            panic!("expected finish-task");
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&finish).unwrap()["header"]["action"],
+            "finish-task"
+        );
+        expect_read_waiting(&checkpoint_rx);
+        for message in [
+            heartbeat,
+            message_result(3, "退出程序。", true),
+            message_result(3, "退出程序。", true),
+            message_result(4, "未完成的草稿", false),
+        ] {
+            read_tx.send(ScriptRead::Message(message)).unwrap();
+            expect_read_waiting(&checkpoint_rx);
+        }
+        read_tx.send(ScriptRead::Message(provider_event("task-finished", json!({
+            "output": {}, "usage": {"duration": 6, "input_tokens": 80, "output_tokens": 16, "total_tokens": 96}
+        })))).unwrap();
+        expect_closed(&checkpoint_rx);
+        join.join().unwrap().unwrap();
+
+        let mut finished = 0;
+        let mut delivery = 0;
+        let transcript_events: Vec<_> = event_rx
+            .try_iter()
+            .filter_map(|event| match event {
+                AsrEvent::Partial {
+                    committed,
+                    unstable,
+                } => Some(format!("partial:{committed}|{unstable}")),
+                AsrEvent::SegmentFinal { text } => Some(format!("segment:{text}")),
+                AsrEvent::Final { text } => Some(format!("final:{text}")),
+                AsrEvent::Finished => {
+                    finished += 1;
+                    None
+                }
+                AsrEvent::AudioDeliveryCompleted { .. } => {
+                    delivery += 1;
+                    None
+                }
+                AsrEvent::TimestampDiagnostics { .. } => None,
+                event => panic!("unexpected event: {event:?}"),
+            })
+            .collect();
+        assert_eq!(
+            transcript_events,
+            [
+                "partial:|嗯打开",
+                "partial:|嗯打开设置",
+                "segment:打开设置。",
+                "partial:打开设置。|然后保存",
+                "segment:打开设置。然后保存。",
+                "segment:打开语音设置。然后保存。",
+                "partial:打开语音设置。然后保存。|退出",
+                "segment:打开语音设置。然后保存。退出程序。",
+                "partial:打开语音设置。然后保存。退出程序。|未完成的草稿",
+                "final:打开语音设置。然后保存。退出程序。",
+            ]
+        );
+        assert_eq!(finished, 1);
+        assert_eq!(delivery, 1);
+    }
+
+    fn scripted_completion(
+        model: &str,
+        results: Vec<Message>,
+        output: serde_json::Value,
+    ) -> Vec<AsrEvent> {
+        let mut config = crate::config::Config::default();
+        config.asr.alibaba_audio3.model = model.into();
+        let (control_tx, control_rx) = mpsc::channel();
+        let (read_tx, read_rx) = mpsc::channel();
+        let (checkpoint_tx, _checkpoint_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        control_tx.send(crate::backend::AsrControl::Finish).unwrap();
+        read_tx
+            .send(ScriptRead::Message(provider_event(
+                "task-started",
+                json!({}),
+            )))
+            .unwrap();
+        for message in results {
+            read_tx.send(ScriptRead::Message(message)).unwrap();
+        }
+        read_tx
+            .send(ScriptRead::Message(provider_event(
+                "task-finished",
+                json!({"output": output}),
+            )))
+            .unwrap();
+        run_established_socket(
+            &mut ScriptedSocket {
+                read_rx,
+                checkpoint_tx,
+            },
+            &ManualClock::default(),
+            EstablishedSession {
+                config: &config,
+                spec: AudioSpec {
+                    sample_rate_hz: 16_000,
+                },
+                task_id: TASK_ID,
+                startup_deadline: STARTUP_DEADLINE_MS,
+                control_rx,
+                abort_flag: &AtomicBool::new(false),
+                event_tx: &event_tx,
+            },
+        )
+        .unwrap();
+        event_rx.try_iter().collect()
+    }
+
+    #[test]
+    fn message_nonempty_results_without_valid_sentence_ids_are_protocol_errors() {
+        for sentence in [
+            json!({"text": "private transcript", "sentence_end": false}),
+            json!({"sentence_id": 0, "text": "private transcript", "sentence_end": true}),
+            json!({"sentence_id": "1", "text": "private transcript", "sentence_end": true}),
+        ] {
+            let (_control_tx, read_tx, checkpoint_rx, event_rx, join) =
+                spawn_scripted_lifecycle_for_model(
+                    ManualClock::default(),
+                    Arc::new(AtomicBool::new(false)),
+                    CUSTOM_MESSAGE_MODEL,
+                );
+            start_scripted_lifecycle(&read_tx, &checkpoint_rx, &event_rx);
+            read_tx
+                .send(ScriptRead::Message(provider_event(
+                    "result-generated",
+                    json!({"output": {"sentence": sentence}}),
+                )))
+                .unwrap();
+            assert!(matches!(
+                event_rx.recv().unwrap(),
+                AsrEvent::TimestampDiagnostics { .. }
+            ));
+            assert!(matches!(
+                event_rx.recv().unwrap(),
+                AsrEvent::Error {
+                    kind: FailureKind::Protocol
+                }
+            ));
+            let error = join.join().unwrap().unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Qwen-Audio-3 Message result is missing a valid sentence ID"
+            );
+            assert!(!format!("{error:#}").contains("private transcript"));
+            assert!(event_rx.try_iter().next().is_none());
+        }
+    }
+
+    #[test]
+    fn message_never_promotes_unfinished_partials_or_task_output_to_final() {
+        for results in [
+            vec![message_result(1, "unfinished", false)],
+            vec![
+                message_result(1, "removed by polishing", false),
+                message_result(1, "", true),
+                message_result(1, "stale", false),
+            ],
+        ] {
+            let events = scripted_completion(
+                AUDIO3_MESSAGE_MODEL,
+                results,
+                json!({"text": "not a sentence final"}),
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, AsrEvent::Finished))
+            );
+            assert!(
+                events
+                    .iter()
+                    .all(|event| !matches!(event, AsrEvent::Final { .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn message_preserves_distinct_identical_sentences_and_english_preview_spacing() {
+        let events = scripted_completion(
+            AUDIO3_MESSAGE_MODEL,
+            vec![
+                message_result(1, "hello", true),
+                message_result(2, "hello", false),
+                message_result(2, "hello", true),
+                message_result(2, "hello", true),
+            ],
+            json!({}),
+        );
+        assert!(events.iter().any(|event| matches!(event,
+            AsrEvent::Partial { committed, unstable } if committed == "hello" && unstable == " hello"
+        )));
+        assert!(events.iter().any(|event| matches!(event,
+            AsrEvent::Final { text } if text == "hello hello"
+        )));
+    }
+
+    #[test]
+    fn configured_model_ids_share_message_finalization_rules() {
+        for model in [AUDIO3_MESSAGE_MODEL, CUSTOM_MESSAGE_MODEL] {
+            for output in [json!({}), json!({"text": "ignored task output"})] {
+                let events = scripted_completion(
+                    model,
+                    vec![
+                        message_result(1, "hello", true),
+                        message_result(1, "hello", true),
+                        message_result(2, "draft", false),
+                    ],
+                    output,
+                );
+                let finals: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        AsrEvent::Final { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(finals, ["hello"]);
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, AsrEvent::SegmentFinal { .. }))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, AsrEvent::Finished))
+                        .count(),
+                    1
+                );
+            }
+        }
     }
 
     #[test]
@@ -3652,11 +3943,98 @@ mod tests {
     }
 
     #[test]
-    fn standard_run_task_envelope_is_exactly_backward_compatible() {
+    fn message_run_task_sends_only_supported_controls_and_preserves_context() {
+        let context = two_round_context();
+        let vocabulary = [Audio3VocabularyTerm {
+            term: "Voice Input".into(),
+            weight: 5,
+        }];
+        let envelope = run_task_envelope(
+            TASK_ID,
+            AUDIO3_MESSAGE_MODEL,
+            AudioSpec {
+                sample_rate_hz: 16_000,
+            },
+            Audio3RequestControls {
+                language: Language::Japanese,
+                language_hints_enabled: true,
+                heartbeat_enabled: true,
+                recognition: EffectiveAudio3RecognitionControls {
+                    max_sentence_silence_ms: 400,
+                    speech_noise_threshold: Some(0.25),
+                },
+                vocabulary: &vocabulary,
+                session_context: Some(&context),
+            },
+        );
+        assert_eq!(envelope["payload"]["model"], AUDIO3_MESSAGE_MODEL);
+        assert_eq!(
+            envelope["payload"]["parameters"],
+            json!({
+                "format": "pcm",
+                "sample_rate": 16_000,
+                "heartbeat": true,
+                "max_sentence_silence": 400,
+                "speech_noise_threshold": 0.25,
+                "language_hints": ["ja", "en"],
+                "vocabulary": {"Voice Input": 5},
+                "intermediate_result_enabled": true,
+                "disfluency_removal_enabled": true
+            })
+        );
+        assert_eq!(
+            envelope["payload"]["input"]["context"],
+            json!(context.messages)
+        );
+    }
+
+    #[test]
+    fn message_rejects_non_16khz_audio_for_all_configured_model_ids() {
+        for model in [AUDIO3_MESSAGE_MODEL, CUSTOM_MESSAGE_MODEL] {
+            let mut config = crate::config::Config::default();
+            config.asr.alibaba_audio3.model = model.into();
+            let (read_tx, read_rx) = mpsc::channel();
+            let (checkpoint_tx, checkpoint_rx) = mpsc::channel();
+            let (event_tx, _event_rx) = mpsc::channel();
+            let mut socket = ScriptedSocket {
+                read_rx,
+                checkpoint_tx,
+            };
+            read_tx
+                .send(ScriptRead::Message(provider_event(
+                    "task-started",
+                    json!({}),
+                )))
+                .unwrap();
+            let result = start_task(
+                &mut socket,
+                &ManualClock::default(),
+                &config,
+                AudioSpec {
+                    sample_rate_hz: 8_000,
+                },
+                None,
+                TASK_ID,
+                STARTUP_DEADLINE_MS,
+                &AtomicBool::new(false),
+                &event_tx,
+                None,
+            );
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Qwen-Audio-3 Message requires 16000 Hz audio"
+            );
+            assert!(checkpoint_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn standard_run_task_envelope_uses_message_protocol() {
+        let audio3 = AlibabaAudio3Config::default();
         assert_eq!(
             run_task_envelope(
                 TASK_ID,
-                "qwen-audio-3.0-asr-flash-streaming",
+                &audio3.model,
                 AudioSpec {
                     sample_rate_hz: 16_000,
                 },
@@ -3664,7 +4042,7 @@ mod tests {
                     language: Language::SimplifiedChinese,
                     language_hints_enabled: true,
                     heartbeat_enabled: true,
-                    recognition: AlibabaAudio3Config::default().effective_recognition_controls(),
+                    recognition: audio3.effective_recognition_controls(),
                     vocabulary: &[],
                     session_context: None,
                 },
@@ -3679,7 +4057,7 @@ mod tests {
                     "task_group": "audio",
                     "task": "asr",
                     "function": "recognition",
-                    "model": "qwen-audio-3.0-asr-flash-streaming",
+                    "model": AUDIO3_MESSAGE_MODEL,
                     "input": {},
                     "parameters": {
                         "format": "pcm",
@@ -3687,7 +4065,8 @@ mod tests {
                         "language_hints": ["zh", "en"],
                         "heartbeat": true,
                         "max_sentence_silence": 800,
-                        "semantic_punctuation_enabled": false
+                        "intermediate_result_enabled": true,
+                        "disfluency_removal_enabled": true
                     }
                 }
             })
@@ -3745,42 +4124,22 @@ mod tests {
                 heartbeat_enabled: false,
                 recognition: EffectiveAudio3RecognitionControls {
                     max_sentence_silence_ms: 200,
-                    semantic_punctuation_enabled: true,
-                    multi_threshold_mode_enabled: false,
                     speech_noise_threshold: None,
                 },
                 vocabulary: &[],
                 session_context: None,
             },
         );
-        assert!(
-            disabled["payload"]["parameters"]
-                .get("language_hints")
-                .is_none()
-        );
-        assert_eq!(disabled["payload"]["parameters"]["heartbeat"], false);
         assert_eq!(
-            disabled["payload"]["parameters"]["max_sentence_silence"],
-            200
-        );
-        assert_eq!(
-            disabled["payload"]["parameters"]["semantic_punctuation_enabled"],
-            true
-        );
-        assert!(
-            disabled["payload"]["parameters"]
-                .get("multi_threshold_mode_enabled")
-                .is_none()
-        );
-        assert!(
-            disabled["payload"]["parameters"]
-                .get("speech_noise_threshold")
-                .is_none()
-        );
-        assert!(
-            disabled["payload"]["parameters"]
-                .get("vocabulary")
-                .is_none()
+            disabled["payload"]["parameters"],
+            json!({
+                "format": "pcm",
+                "sample_rate": 16_000,
+                "heartbeat": false,
+                "max_sentence_silence": 200,
+                "intermediate_result_enabled": true,
+                "disfluency_removal_enabled": true
+            })
         );
 
         let vocabulary = [
@@ -3794,16 +4153,15 @@ mod tests {
             },
         ];
         let custom_audio3 = AlibabaAudio3Config {
+            model: CUSTOM_MESSAGE_MODEL.into(),
             recognition_preset: Audio3RecognitionPreset::Custom,
             max_sentence_silence_ms: 6_000,
-            semantic_punctuation_enabled: false,
-            multi_threshold_mode_enabled: true,
             speech_noise_threshold: Some(0.25),
             ..AlibabaAudio3Config::default()
         };
         let configured = run_task_envelope(
             TASK_ID,
-            "model",
+            &custom_audio3.model,
             AudioSpec {
                 sample_rate_hz: 16_000,
             },
@@ -3828,13 +4186,20 @@ mod tests {
             configured["payload"]["parameters"]["max_sentence_silence"],
             6_000
         );
+        assert_eq!(configured["payload"]["model"], CUSTOM_MESSAGE_MODEL);
         assert_eq!(
-            configured["payload"]["parameters"]["multi_threshold_mode_enabled"],
-            true
-        );
-        assert_eq!(
-            configured["payload"]["parameters"]["speech_noise_threshold"],
-            0.25
+            configured["payload"]["parameters"],
+            json!({
+                "format": "pcm",
+                "sample_rate": 16_000,
+                "heartbeat": true,
+                "max_sentence_silence": 6_000,
+                "speech_noise_threshold": 0.25,
+                "language_hints": ["ja", "en"],
+                "vocabulary": {"Voice Input": 5, "语音输入": 50},
+                "intermediate_result_enabled": true,
+                "disfluency_removal_enabled": true
+            })
         );
     }
 
@@ -3846,7 +4211,7 @@ mod tests {
         };
         let low_latency = run_task_envelope(
             TASK_ID,
-            "model",
+            &audio3.model,
             AudioSpec {
                 sample_rate_hz: 16_000,
             },
@@ -3860,15 +4225,22 @@ mod tests {
             },
         );
         let low_parameters = &low_latency["payload"]["parameters"];
-        assert_eq!(low_parameters["max_sentence_silence"], 400);
-        assert_eq!(low_parameters["semantic_punctuation_enabled"], false);
-        assert_eq!(low_parameters["multi_threshold_mode_enabled"], true);
-        assert!(low_parameters.get("speech_noise_threshold").is_none());
+        assert_eq!(
+            low_parameters,
+            &json!({
+                "format": "pcm",
+                "sample_rate": 16_000,
+                "heartbeat": false,
+                "max_sentence_silence": 400,
+                "intermediate_result_enabled": true,
+                "disfluency_removal_enabled": true
+            })
+        );
 
         audio3.recognition_preset = Audio3RecognitionPreset::LongForm;
         let long_form = run_task_envelope(
             TASK_ID,
-            "model",
+            &audio3.model,
             AudioSpec {
                 sample_rate_hz: 16_000,
             },
@@ -3882,14 +4254,17 @@ mod tests {
             },
         );
         let long_parameters = &long_form["payload"]["parameters"];
-        assert_eq!(long_parameters["max_sentence_silence"], 1_300);
-        assert_eq!(long_parameters["semantic_punctuation_enabled"], true);
-        assert!(
-            long_parameters
-                .get("multi_threshold_mode_enabled")
-                .is_none()
+        assert_eq!(
+            long_parameters,
+            &json!({
+                "format": "pcm",
+                "sample_rate": 16_000,
+                "heartbeat": false,
+                "max_sentence_silence": 1_300,
+                "intermediate_result_enabled": true,
+                "disfluency_removal_enabled": true
+            })
         );
-        assert!(long_parameters.get("speech_noise_threshold").is_none());
     }
 
     #[test]
@@ -3924,55 +4299,40 @@ mod tests {
         let finished = Message::Text(
             json!({
                 "header": {"event": "task-finished", "task_id": TASK_ID},
-                "payload": {"output": {"text": "authoritative final"}}
+                "payload": {"output": {}, "usage": {"duration": 1}}
             })
             .to_string(),
         );
         assert_eq!(
             parse_server_event(finished, TASK_ID).unwrap(),
-            Some(ServerEvent::TaskFinished {
-                text: Some("authoritative final".into())
-            })
+            Some(ServerEvent::TaskFinished)
         );
     }
 
     #[test]
     fn parses_correlated_partial_and_final_sentence_results() {
-        let partial = Message::Text(
-            json!({
-                "header": {"event": "result-generated", "task_id": TASK_ID},
-                "payload": {"output": {"sentence": {
-                    "text": "hello",
-                    "sentence_end": false
-                }}}
-            })
-            .to_string(),
-        );
+        let timestamp_summary = Audio3TimestampSummary {
+            timestamp_bearing_result_count: 1,
+            accepted_timed_unit_count: 1,
+            latest_valid_audio_end_ms: Some(100),
+            ..Audio3TimestampSummary::default()
+        };
         assert_eq!(
-            parse_server_event(partial, TASK_ID).unwrap(),
+            parse_server_event(message_result(1, "hello", false), TASK_ID).unwrap(),
             Some(ServerEvent::ResultGenerated {
                 text: "hello".into(),
+                sentence_id: Some(1),
                 sentence_final: false,
-                timestamp_summary: Audio3TimestampSummary::default(),
+                timestamp_summary,
             })
-        );
-
-        let final_sentence = Message::Text(
-            json!({
-                "header": {"event": "result-generated", "task_id": TASK_ID},
-                "payload": {"output": {"sentence": {
-                    "text": "hello world",
-                    "sentence_end": true
-                }}}
-            })
-            .to_string(),
         );
         assert_eq!(
-            parse_server_event(final_sentence, TASK_ID).unwrap(),
+            parse_server_event(message_result(1, "hello world", true), TASK_ID).unwrap(),
             Some(ServerEvent::ResultGenerated {
                 text: "hello world".into(),
+                sentence_id: Some(1),
                 sentence_final: true,
-                timestamp_summary: Audio3TimestampSummary::default(),
+                timestamp_summary,
             })
         );
     }
@@ -4049,7 +4409,7 @@ mod tests {
         };
         let retained_words = {
             let envelope: BorrowedResultEnvelope<'_> = serde_json::from_str(&raw).unwrap();
-            let mut sentence = envelope.payload.output.sentence.unwrap();
+            let mut sentence = envelope.payload.output.sentence;
             assert!(matches!(sentence.text, Some(Cow::Borrowed(_))));
             sentence.words.take().unwrap()
         };
@@ -4303,11 +4663,11 @@ mod tests {
         const SENTINEL: &str = "oversize-private-raw-value-sentinel";
         let message = provider_event(
             "result-generated",
-            json!({"output": {"text": format!(
-                "{}{}",
-                SENTINEL,
-                "x".repeat(MAX_SERVER_MESSAGE_BYTES)
-            )}}),
+            json!({"output": {"sentence": {
+                "sentence_id": 1,
+                "text": format!("{}{}", SENTINEL, "x".repeat(MAX_SERVER_MESSAGE_BYTES)),
+                "sentence_end": true
+            }}}),
         );
         let error = parse_server_event(message, TASK_ID).unwrap_err();
         assert_eq!(
@@ -4477,8 +4837,8 @@ mod tests {
     }
 
     #[test]
-    fn mixed_timed_and_untimed_revisions_leave_assembly_and_authoritative_output_unchanged() {
-        let mut assembler = TranscriptAssembler::default();
+    fn mixed_timed_and_untimed_sentence_revisions_preserve_final_text() {
+        let mut assembler = MessageTranscriptAssembler::default();
         let (timed_partial, partial_final, _) = parse_result_sentence(json!({
             "sentence_id": 10,
             "begin_time": 0,
@@ -4488,42 +4848,92 @@ mod tests {
             "words": [{"begin_time": 0, "end_time": 100}]
         }));
         assert!(!partial_final);
-        assert_eq!(
-            assembler.apply_partial(timed_partial),
-            (String::new(), "draft".into())
-        );
+        assert!(matches!(
+            assembler.apply_result(Some(10), timed_partial, partial_final).unwrap(),
+            Some(AsrEvent::Partial { committed, unstable })
+                if committed.is_empty() && unstable == "draft"
+        ));
         let (untimed_final, sentence_final, summary) = parse_result_sentence(json!({
+            "sentence_id": 10,
             "text": "revised final",
             "sentence_end": true
         }));
         assert!(sentence_final);
-        assert_eq!(summary, Audio3TimestampSummary::default());
-        assert_eq!(
-            assembler.apply_segment_final(untimed_final),
-            "revised final"
-        );
-        assert_eq!(
-            assembler.finish(Some("authoritative task output".into())),
-            "authoritative task output"
-        );
+        assert_eq!(summary.timestamp_bearing_result_count, 1);
+        assert_eq!(summary.result_with_rejected_timestamp_metadata_count, 1);
+        assert!(matches!(
+            assembler.apply_result(Some(10), untimed_final, sentence_final).unwrap(),
+            Some(AsrEvent::SegmentFinal { text }) if text == "revised final"
+        ));
+        assert_eq!(assembler.finish(), "revised final");
     }
 
     #[test]
-    fn assembler_emits_conservative_partial_segment_and_final_text() {
-        let mut assembler = TranscriptAssembler::default();
-        assert_eq!(
-            assembler.apply_partial("hello".into()),
-            (String::new(), "hello".into())
-        );
-        assert_eq!(
-            assembler.apply_segment_final("hello world".into()),
-            "hello world"
-        );
-        assert_eq!(
-            assembler.apply_partial("again".into()),
-            ("hello world".into(), "again".into())
-        );
-        assert_eq!(assembler.finish(None), "hello world again");
+    fn message_assembler_keeps_unfinished_drafts_out_of_final() {
+        let mut assembler = MessageTranscriptAssembler::default();
+        assert!(matches!(
+            assembler.apply_result(Some(1), "hello".into(), false).unwrap(),
+            Some(AsrEvent::Partial { committed, unstable })
+                if committed.is_empty() && unstable == "hello"
+        ));
+        assert!(matches!(
+            assembler.apply_result(Some(1), "hello world".into(), true).unwrap(),
+            Some(AsrEvent::SegmentFinal { text }) if text == "hello world"
+        ));
+        assert!(matches!(
+            assembler.apply_result(Some(2), "again".into(), false).unwrap(),
+            Some(AsrEvent::Partial { committed, unstable })
+                if committed == "hello world" && unstable == " again"
+        ));
+        assert_eq!(assembler.finish(), "hello world");
+    }
+
+    #[test]
+    fn message_assembly_bounds_utf8_storage_and_reclaims_replaced_drafts() {
+        let mut assembler = MessageTranscriptAssembler::default();
+        assembler
+            .apply_result(Some(1), "你".repeat(MAX_TRANSCRIPT_BYTES), false)
+            .unwrap();
+        assert!(assembler.retained_bytes <= MAX_TRANSCRIPT_BYTES);
+        assert!(assembler.finish().is_empty());
+        assembler.apply_result(Some(1), "你".into(), true).unwrap();
+        assert_eq!(assembler.retained_bytes, 3);
+        let update = assembler
+            .apply_result(Some(2), "好".repeat(MAX_TRANSCRIPT_BYTES), true)
+            .unwrap();
+        let Some(AsrEvent::SegmentFinal { text }) = update else {
+            panic!("expected final sentences");
+        };
+        assert!(text.len() <= MAX_TRANSCRIPT_BYTES);
+        assert!(text.starts_with("你好"));
+        assert_eq!(text, assembler.finish());
+        assert!(assembler.retained_bytes <= MAX_TRANSCRIPT_BYTES);
+    }
+
+    #[test]
+    fn message_sentence_records_are_bounded_even_for_empty_finals_and_sparse_ids() {
+        let mut assembler = MessageTranscriptAssembler::default();
+        assembler
+            .apply_result(Some(u64::MAX), "x".repeat(MAX_TRANSCRIPT_BYTES - 1), true)
+            .unwrap();
+        assembler
+            .apply_result(Some(1), String::new(), true)
+            .unwrap();
+        assert_eq!(assembler.retained_bytes, MAX_TRANSCRIPT_BYTES);
+        assert_eq!(assembler.sentences.len(), 2);
+        for id in 2..100 {
+            assert!(
+                assembler
+                    .apply_result(Some(id), String::new(), true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(assembler.sentences.len(), 2);
+        let error = assembler
+            .apply_result(None, "private-text".into(), true)
+            .unwrap_err();
+        assert!(!format!("{error:#}").contains("private-text"));
     }
 
     #[test]
@@ -4610,14 +5020,14 @@ mod tests {
         );
         assert!(parse_server_event(mismatched, TASK_ID).is_err());
 
-        let malformed = Message::Text(
-            json!({
-                "header": {"event": "result-generated", "task_id": TASK_ID},
-                "payload": {"output": {"sentence": {"sentence_end": true}}}
-            })
-            .to_string(),
-        );
-        assert!(parse_server_event(malformed, TASK_ID).is_err());
+        for output in [
+            json!({"sentence": {"sentence_id": 1, "sentence_end": true}}),
+            json!({"text": "not a Message sentence"}),
+            json!({"sentence": null, "text": "not a Message sentence"}),
+        ] {
+            let malformed = provider_event("result-generated", json!({"output": output}));
+            assert!(parse_server_event(malformed, TASK_ID).is_err());
+        }
     }
 
     #[test]

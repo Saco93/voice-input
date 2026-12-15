@@ -91,23 +91,9 @@ pub fn run_model_wizard(config: &mut Config) -> Result<()> {
             }
         }
         AsrProvider::AlibabaQwenAudio3 => {
-            println!("Configure the Alibaba API key and Audio3 options in Voice Input Settings.");
-            print!(
-                "Fallback to local CLI on remote failure [{}] (y/n): ",
-                if config.asr.fallback_to_local {
-                    "y"
-                } else {
-                    "n"
-                }
+            println!(
+                "Qwen-Audio 3.1 Message uses one streaming task with built-in polishing. Configure the Alibaba API key in Voice Input Settings."
             );
-            io::stdout().flush().ok();
-            let fallback = read_line()?;
-            match fallback.trim().to_ascii_lowercase().as_str() {
-                "" => {}
-                "y" | "yes" => config.asr.fallback_to_local = true,
-                "n" | "no" => config.asr.fallback_to_local = false,
-                value => bail!("unknown fallback choice `{value}`"),
-            }
         }
     }
 

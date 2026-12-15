@@ -31,7 +31,11 @@ pub fn run() -> Result<()> {
     match crate::args::parse()? {
         ParsedCommand::Daemon => {
             let mut config = Config::load()?;
-            crate::credentials::apply_runtime_credentials(&mut config)?;
+            if config.llm_refinement_enabled() {
+                crate::credentials::apply_runtime_credentials(&mut config)?;
+            } else {
+                crate::credentials::apply_asr_credential(&mut config)?;
+            }
             daemon::run(config)
         }
         ParsedCommand::Record(action) => {
@@ -76,14 +80,16 @@ pub fn run() -> Result<()> {
 fn record_action_needs_focus(config: &Config, action: crate::args::RecordAction) -> bool {
     let start_terminology_consumer = config.llm.agent_context_enabled
         && (config.llm.enabled || config.asr.provider == AsrProvider::AlibabaQwenAudio3);
+    // Message uses the stop-time destination only for local chat punctuation.
+    let needs_destination = config.llm.enabled || config.asr.uses_message();
     match action {
         crate::args::RecordAction::Start | crate::args::RecordAction::Restart => {
             start_terminology_consumer
         }
         // A toggle can start and consume start-time terminology, or stop and
         // consume destination style for refinement.
-        crate::args::RecordAction::Toggle => start_terminology_consumer || config.llm.enabled,
-        crate::args::RecordAction::Stop => config.llm.enabled,
+        crate::args::RecordAction::Toggle => start_terminology_consumer || needs_destination,
+        crate::args::RecordAction::Stop => needs_destination,
         crate::args::RecordAction::Cancel => false,
     }
 }
@@ -268,38 +274,16 @@ fn open_history() -> Result<()> {
 }
 
 fn run_asr_test(options: AsrTestOptions) -> Result<()> {
-    let mut config = load_audio3_test_config("asr test")?;
-    let metadata = match fs::metadata(&options.file) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            anyhow::bail!("ASR test file does not exist: {}", options.file.display())
-        }
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "failed to inspect ASR test file `{}`",
-                    options.file.display()
-                )
-            });
-        }
-    };
-    if !metadata.is_file() {
-        anyhow::bail!("ASR test path is not a file: {}", options.file.display());
-    }
-
-    apply_audio3_test_credentials(&mut config)?;
-
-    match backend::transcribe_qwen_audio3_full_audio(&config, &options.file, None)? {
-        Some(transcript) => println!("{transcript}"),
-        None => println!("No transcript (empty audio)."),
-    }
-    Ok(())
+    stream_test_file(load_audio3_test_config("asr test")?, &options.file)
 }
 
 fn run_asr_stream_test(options: AsrStreamTestOptions) -> Result<()> {
-    let mut config = load_audio3_test_config("asr stream-test")?;
+    stream_test_file(load_audio3_test_config("asr stream-test")?, &options.file)
+}
+
+fn stream_test_file(mut config: Config, file: &std::path::Path) -> Result<()> {
     let samples = wav::read_pcm16_wav(
-        &options.file,
+        file,
         config.audio.sample_rate,
         config.audio.max_duration_secs,
     )?;
@@ -322,7 +306,7 @@ fn load_audio3_test_config(command: &str) -> Result<Config> {
 }
 
 fn apply_audio3_test_credentials(config: &mut Config) -> Result<()> {
-    crate::credentials::apply_runtime_credentials(config)?;
+    crate::credentials::apply_asr_credential(config)?;
     if config.asr.alibaba_audio3.api_key.trim().is_empty() {
         config.asr.alibaba_audio3.api_key =
             crate::credentials::decrypt(crate::credentials::ALIBABA_CREDENTIAL_ID)
@@ -504,7 +488,6 @@ fn hud_control_command(command: HudCommand) -> String {
 #[cfg(test)]
 mod tests {
     use std::{
-        path::Path,
         sync::{Arc, Mutex, atomic::AtomicBool, mpsc},
         thread,
         time::Duration,
@@ -519,7 +502,7 @@ mod tests {
     use crate::{
         args::{OutputFormat, RecordAction},
         backend::{ASR_CONTROL_QUEUE_CAPACITY, AsrBackend, AsrControl, AsrEvent, AsrSessionHandle},
-        config::{AsrProvider, Config, NativeFinalPassMode},
+        config::{AsrProvider, Config},
         diagnostics::{
             DIAGNOSTICS_SCHEMA_VERSION, Diagnostics, FailureKind, FinalPassKind, OverallOutcome,
             Provider, SelectedResult, SessionDiagnostics, StageStatus, SupportPayload,
@@ -568,10 +551,6 @@ mod tests {
                 join,
             })
         }
-
-        fn transcribe_file(&self, _config: &Config, _wav_path: &Path) -> Result<String> {
-            unreachable!("stream test must not use native file transcription")
-        }
     }
 
     #[test]
@@ -581,12 +560,8 @@ mod tests {
             ..Config::default()
         };
         config.asr.provider = AsrProvider::AlibabaQwenAudio3;
-        config.asr.alibaba_audio3.native_final_pass_mode = NativeFinalPassMode::Always;
         config.asr.alibaba_audio3.model = "SENTINEL_MODEL".into();
-        config.asr.alibaba_audio3.native_model = "SENTINEL_NATIVE_MODEL".into();
         config.asr.alibaba_audio3.endpoint = "https://SENTINEL_ENDPOINT.example".into();
-        config.asr.alibaba_audio3.native_endpoint =
-            "https://SENTINEL_NATIVE_ENDPOINT.example".into();
         config.asr.alibaba_audio3.api_key = "SENTINEL_CREDENTIAL".into();
 
         let mut snapshot = Snapshot::idle(&config);
@@ -605,9 +580,7 @@ mod tests {
         for private_value in [
             "SENTINEL_STATE_PATH",
             "SENTINEL_MODEL",
-            "SENTINEL_NATIVE_MODEL",
             "SENTINEL_ENDPOINT",
-            "SENTINEL_NATIVE_ENDPOINT",
             "SENTINEL_CREDENTIAL",
             "SENTINEL_TOOLTIP",
             "SENTINEL_TRANSCRIPT",
@@ -735,8 +708,8 @@ mod tests {
         assert!(!record_action_needs_focus(&config, RecordAction::Start));
         config.asr.provider = AsrProvider::AlibabaQwenAudio3;
         assert!(record_action_needs_focus(&config, RecordAction::Start));
-        assert!(!record_action_needs_focus(&config, RecordAction::Stop));
-
+        assert!(record_action_needs_focus(&config, RecordAction::Stop));
+        config.asr.provider = AsrProvider::LocalCli;
         config.llm.enabled = true;
         assert!(record_action_needs_focus(&config, RecordAction::Start));
         assert!(record_action_needs_focus(&config, RecordAction::Stop));

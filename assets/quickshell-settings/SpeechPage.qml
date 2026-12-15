@@ -7,9 +7,9 @@ SettingsPage {
 
     required property SettingsController controller
     property alias advancedExpanded: speechAdvanced.expanded
-    readonly property bool alibabaAsr: controller.value("asr.provider", "alibaba-qwen-audio3") === "alibaba-qwen-audio3"
+    readonly property bool alibabaAsr: controller.audio3MessageMode
     readonly property string endpointMode: controller.value("asr.alibaba_audio3.endpoint_mode", "workspace")
-    readonly property bool workspaceRouting: (alibabaAsr && endpointMode === "workspace") || (controller.value("llm.enabled", false) && controller.value("llm.endpoint_mode", "custom") === "alibaba-workspace")
+    readonly property bool workspaceRouting: (alibabaAsr && endpointMode === "workspace") || (!controller.audio3MessageMode && controller.value("llm.enabled", false) && controller.value("llm.endpoint_mode", "custom") === "alibaba-workspace")
 
     title: "Speech"
     description: "Configure audio capture and speech recognition."
@@ -61,13 +61,13 @@ SettingsPage {
         SectionCard {
             theme: root.theme
             title: "Recognition"
-            description: "Recognition provider, language, and fallback."
+            description: "Recognition provider and language."
 
             SettingCombo {
                 theme: root.theme
                 label: "Provider"
                 value: root.controller.value("asr.provider", "alibaba-qwen-audio3")
-                labels: ["Qwen-Audio-3", "Local CLI"]
+                labels: ["Qwen-Audio Message", "Local CLI"]
                 values: ["alibaba-qwen-audio3", "local-cli"]
                 error: root.controller.errorFor("asr.provider")
                 enabled: !root.controller.busy
@@ -90,24 +90,13 @@ SettingsPage {
                 }
             }
 
-            SettingSwitch {
-                theme: root.theme
-                label: "Fallback to local"
-                checked: root.controller.value("asr.fallback_to_local", true)
-                help: "Use local recognition when remote recognition fails."
-                enabled: !root.controller.busy
-                onToggled: (checked) => {
-                    return root.controller.setValue("asr.fallback_to_local", checked);
-                }
-            }
-
         }
 
         SectionCard {
-            visible: root.controller.value("asr.provider", "alibaba-qwen-audio3") === "local-cli" || root.controller.value("asr.fallback_to_local", true) || root.controller.hasErrorPrefix("asr.backend_command") || root.controller.hasErrorPrefix("asr.engine") || root.controller.hasErrorPrefix("asr.model")
+            visible: root.controller.value("asr.provider", "alibaba-qwen-audio3") === "local-cli"
             theme: root.theme
             title: "Local recognition"
-            description: "Local CLI backend used as the provider or fallback."
+            description: "Local CLI speech recognition backend."
 
             SettingTextField {
                 theme: root.theme
@@ -150,7 +139,7 @@ SettingsPage {
             visible: root.alibabaAsr || root.workspaceRouting || root.controller.errorFor("credentials.alibaba-api-key").length > 0
             theme: root.theme
             title: "Alibaba credential"
-            description: "Shared by Qwen-Audio-3 and Alibaba refinement."
+            description: "Shared by Message recognition and optional Alibaba refinement for Local CLI."
 
             SettingTextField {
                 theme: root.theme
@@ -171,10 +160,10 @@ SettingsPage {
         }
 
         SectionCard {
-            visible: root.workspaceRouting || (root.alibabaAsr && root.endpointMode === "regional") || root.controller.errorFor("asr.alibaba_audio3.region").length > 0 || root.controller.errorFor("asr.alibaba_audio3.workspace_id").length > 0
+            visible: root.workspaceRouting || (root.alibabaAsr && root.endpointMode === "regional") || (!root.controller.audio3MessageMode && (root.controller.errorFor("asr.alibaba_audio3.region").length > 0 || root.controller.errorFor("asr.alibaba_audio3.workspace_id").length > 0))
             theme: root.theme
             title: "Alibaba routing"
-            description: "Region and Workspace ID are shared by workspace speech recognition and Alibaba refinement."
+            description: root.controller.audio3MessageMode ? "Region and Workspace ID for speech recognition." : "Region and Workspace ID are shared by workspace speech recognition and Alibaba refinement."
 
             SettingCombo {
                 theme: root.theme
@@ -182,7 +171,7 @@ SettingsPage {
                 value: root.controller.value("asr.alibaba_audio3.region", "beijing")
                 labels: ["Beijing", "Singapore"]
                 values: ["beijing", "singapore"]
-                help: "The API key and workspace must belong to this region. A region/key mismatch causes authentication failures; Voice Input never switches regions automatically. Check model availability in the selected region."
+                help: root.controller.audio3MessageMode && !root.workspaceRouting ? "The API key must belong to this region. Voice Input never switches regions automatically. Check model availability in the selected region." : "The API key and workspace must belong to this region. A region/key mismatch causes authentication failures; Voice Input never switches regions automatically. Check model availability in the selected region."
                 error: root.controller.errorFor("asr.alibaba_audio3.region")
                 enabled: !root.controller.busy
                 onSelected: (value) => {
@@ -191,7 +180,7 @@ SettingsPage {
             }
 
             SettingTextField {
-                visible: root.workspaceRouting || root.controller.errorFor("asr.alibaba_audio3.workspace_id").length > 0
+                visible: root.workspaceRouting || (!root.controller.audio3MessageMode && root.controller.errorFor("asr.alibaba_audio3.workspace_id").length > 0)
                 theme: root.theme
                 label: "Workspace ID"
                 value: root.controller.value("asr.alibaba_audio3.workspace_id", "")
@@ -208,8 +197,8 @@ SettingsPage {
         SectionCard {
             visible: root.controller.value("asr.provider", "alibaba-qwen-audio3") === "alibaba-qwen-audio3" || root.controller.hasErrorPrefix("asr.alibaba_audio3.") || root.controller.audio3VocabularyDirty
             theme: root.theme
-            title: "Qwen-Audio-3"
-            description: "Primary streaming recognition with an optional native final pass."
+            title: "Qwen-Audio Message"
+            description: "Message provides live preview and built-in text refinement in one recognition session."
 
             SettingCombo {
                 theme: root.theme
@@ -217,7 +206,7 @@ SettingsPage {
                 value: root.endpointMode
                 labels: ["Workspace (default)", "Regional", "Custom"]
                 values: ["workspace", "regional", "custom"]
-                help: "Workspace routing uses the shared Region and Workspace ID. Regional keeps the legacy shared regional hosts. Custom uses the exact streaming and native endpoints in Advanced; those URLs are ignored in other modes."
+                help: "Workspace uses Region and Workspace ID. Regional uses shared regional hosts. Custom uses the Message endpoint in Advanced."
                 error: root.controller.errorFor("asr.alibaba_audio3.endpoint_mode")
                 enabled: !root.controller.busy
                 onSelected: (value) => {
@@ -255,7 +244,7 @@ SettingsPage {
                 value: root.controller.value("asr.alibaba_audio3.recognition_preset", "standard")
                 labels: ["Standard", "Low-latency dictation", "Long-form", "Custom"]
                 values: ["standard", "low-latency-dictation", "long-form", "custom"]
-                help: "Standard preserves existing behavior. Low-latency dictation and long-form are evaluation candidates pending live pause and noise validation. Custom exposes every raw recognition control."
+                help: "Message presets adjust sentence silence. Custom lets you set silence duration and an optional speech/noise threshold."
                 error: root.controller.errorFor("asr.alibaba_audio3.recognition_preset")
                 enabled: !root.controller.busy
                 onSelected: (value) => {
@@ -276,20 +265,6 @@ SettingsPage {
                 }
             }
 
-            SettingCombo {
-                theme: root.theme
-                label: "Native final pass"
-                value: root.controller.value("asr.alibaba_audio3.native_final_pass_mode", "streaming-only")
-                labels: ["Streaming only", "Adaptive", "Always"]
-                values: ["streaming-only", "adaptive", "always"]
-                help: "Adaptive runs native recognition for unhealthy, incomplete, overloaded, or 30-second recordings. Always requests maximum accuracy for every nonempty recording."
-                error: root.controller.errorFor("asr.alibaba_audio3.native_final_pass_mode")
-                enabled: !root.controller.busy
-                onSelected: (value) => {
-                    return root.controller.setValue("asr.alibaba_audio3.native_final_pass_mode", value);
-                }
-            }
-
         }
 
     }
@@ -298,7 +273,7 @@ SettingsPage {
         id: speechAdvanced
 
         theme: root.theme
-        description: "Capture cadence, timeouts, and provider tuning."
+        description: root.controller.audio3MessageMode ? "Capture, timeouts, and Message recognition tuning." : "Capture cadence, timeouts, and provider tuning."
 
         SettingsGrid {
             SectionCard {
@@ -309,7 +284,7 @@ SettingsPage {
                     theme: root.theme
                     label: "Sample rate"
                     value: root.controller.value("audio.sample_rate", 16000)
-                    help: "Samples per second (Hz)."
+                    help: root.controller.audio3MessageMode ? "Message requires 16000 Hz (16 kHz)." : "Samples per second (Hz)."
                     error: root.controller.errorFor("audio.sample_rate")
                     enabled: !root.controller.busy
                     onEdited: (value) => {
@@ -318,6 +293,7 @@ SettingsPage {
                 }
 
                 SettingTextField {
+                    visible: !root.controller.audio3MessageMode
                     theme: root.theme
                     label: "Partial interval"
                     value: root.controller.value("audio.partial_interval_ms", 1500)
@@ -346,7 +322,7 @@ SettingsPage {
             SectionCard {
                 theme: root.theme
                 title: "Recognition timeouts"
-                showDivider: audio3StreamingCard.visible || audio3NativeCard.visible
+                showDivider: audio3MessageCard.visible
 
                 SettingTextField {
                     theme: root.theme
@@ -375,17 +351,17 @@ SettingsPage {
             }
 
             SectionCard {
-                id: audio3StreamingCard
+                id: audio3MessageCard
 
-                visible: root.controller.value("asr.provider", "alibaba-qwen-audio3") === "alibaba-qwen-audio3" || root.controller.hasErrorPrefix("asr.alibaba_audio3.endpoint") || root.controller.hasErrorPrefix("asr.alibaba_audio3.model") || root.controller.hasErrorPrefix("asr.alibaba_audio3.max_sentence_silence_ms") || root.controller.hasErrorPrefix("asr.alibaba_audio3.semantic_punctuation_enabled") || root.controller.hasErrorPrefix("asr.alibaba_audio3.multi_threshold_mode_enabled") || root.controller.hasErrorPrefix("asr.alibaba_audio3.speech_noise_threshold")
+                visible: root.alibabaAsr || root.controller.hasErrorPrefix("asr.alibaba_audio3.endpoint") || root.controller.hasErrorPrefix("asr.alibaba_audio3.model") || root.controller.hasErrorPrefix("asr.alibaba_audio3.max_sentence_silence_ms") || root.controller.hasErrorPrefix("asr.alibaba_audio3.speech_noise_threshold")
                 theme: root.theme
-                title: "Qwen-Audio-3 streaming"
-                showDivider: audio3NativeCard.visible
+                title: "Qwen-Audio Message"
+                showDivider: false
 
                 SettingTextField {
                     visible: root.endpointMode === "custom"
                     theme: root.theme
-                    label: "Streaming endpoint"
+                    label: "Message endpoint"
                     value: root.controller.value("asr.alibaba_audio3.endpoint", "")
                     error: root.controller.errorFor("asr.alibaba_audio3.endpoint")
                     enabled: !root.controller.busy
@@ -396,8 +372,9 @@ SettingsPage {
 
                 SettingTextField {
                     theme: root.theme
-                    label: "Streaming model"
+                    label: "Model"
                     value: root.controller.value("asr.alibaba_audio3.model", "")
+                    help: "Use a Message-compatible model ID."
                     error: root.controller.errorFor("asr.alibaba_audio3.model")
                     enabled: !root.controller.busy
                     onEdited: (value) => {
@@ -415,32 +392,6 @@ SettingsPage {
                     enabled: !root.controller.busy
                     onEdited: (value) => {
                         return root.controller.setValue("asr.alibaba_audio3.max_sentence_silence_ms", value);
-                    }
-                }
-
-                SettingSwitch {
-                    visible: root.controller.value("asr.alibaba_audio3.recognition_preset", "standard") === "custom" || root.controller.errorFor("asr.alibaba_audio3.semantic_punctuation_enabled").length > 0 || root.controller.errorFor("asr.alibaba_audio3.multi_threshold_mode_enabled").length > 0
-                    theme: root.theme
-                    label: "Enable semantic punctuation"
-                    checked: root.controller.value("asr.alibaba_audio3.semantic_punctuation_enabled", false)
-                    help: "Allow the streaming model to use semantic punctuation when finalizing speech segments."
-                    error: root.controller.errorFor("asr.alibaba_audio3.semantic_punctuation_enabled")
-                    enabled: !root.controller.busy
-                    onToggled: (checked) => {
-                        return root.controller.setValue("asr.alibaba_audio3.semantic_punctuation_enabled", checked);
-                    }
-                }
-
-                SettingSwitch {
-                    visible: root.controller.value("asr.alibaba_audio3.recognition_preset", "standard") === "custom" || root.controller.errorFor("asr.alibaba_audio3.multi_threshold_mode_enabled").length > 0
-                    theme: root.theme
-                    label: "Enable multi-threshold mode"
-                    checked: root.controller.value("asr.alibaba_audio3.multi_threshold_mode_enabled", false)
-                    help: "Use the documented adaptive VAD threshold mode. It cannot be combined with semantic punctuation."
-                    error: root.controller.errorFor("asr.alibaba_audio3.multi_threshold_mode_enabled")
-                    enabled: !root.controller.busy
-                    onToggled: (checked) => {
-                        return root.controller.setValue("asr.alibaba_audio3.multi_threshold_mode_enabled", checked);
                     }
                 }
 
@@ -473,51 +424,6 @@ SettingsPage {
                     enabled: !root.controller.busy && root.controller.value("asr.alibaba_audio3.speech_noise_threshold", null) !== null
                     onEdited: (value) => {
                         return root.controller.setValue("asr.alibaba_audio3.speech_noise_threshold", value);
-                    }
-                }
-
-            }
-
-            SectionCard {
-                id: audio3NativeCard
-
-                visible: root.controller.value("asr.provider", "alibaba-qwen-audio3") === "alibaba-qwen-audio3" || root.controller.hasErrorPrefix("asr.alibaba_audio3.native_")
-                theme: root.theme
-                title: "Qwen-Audio-3 native final pass"
-                showDivider: false
-
-                SettingTextField {
-                    visible: root.endpointMode === "custom"
-                    theme: root.theme
-                    label: "Native endpoint"
-                    value: root.controller.value("asr.alibaba_audio3.native_endpoint", "")
-                    error: root.controller.errorFor("asr.alibaba_audio3.native_endpoint")
-                    enabled: !root.controller.busy
-                    onEdited: (value) => {
-                        return root.controller.setValue("asr.alibaba_audio3.native_endpoint", value);
-                    }
-                }
-
-                SettingTextField {
-                    theme: root.theme
-                    label: "Native model"
-                    value: root.controller.value("asr.alibaba_audio3.native_model", "")
-                    error: root.controller.errorFor("asr.alibaba_audio3.native_model")
-                    enabled: !root.controller.busy
-                    onEdited: (value) => {
-                        return root.controller.setValue("asr.alibaba_audio3.native_model", value);
-                    }
-                }
-
-                SettingTextField {
-                    theme: root.theme
-                    label: "Native timeout"
-                    value: root.controller.value("asr.alibaba_audio3.native_timeout_ms", 20000)
-                    help: "Milliseconds."
-                    error: root.controller.errorFor("asr.alibaba_audio3.native_timeout_ms")
-                    enabled: !root.controller.busy
-                    onEdited: (value) => {
-                        return root.controller.setValue("asr.alibaba_audio3.native_timeout_ms", value);
                     }
                 }
 

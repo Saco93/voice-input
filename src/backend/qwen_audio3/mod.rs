@@ -1,7 +1,4 @@
-mod native;
 mod streaming;
-
-use std::path::Path;
 
 use anyhow::Result;
 use serde_json::{Map, Value, json};
@@ -27,13 +24,7 @@ impl AsrBackend for QwenAudio3Backend {
     ) -> Result<AsrSessionHandle> {
         streaming::spawn_session(config, options)
     }
-
-    fn transcribe_file(&self, config: &Config, wav_path: &Path) -> Result<String> {
-        Ok(native::transcribe_full_audio(config, wav_path, None)?.unwrap_or_default())
-    }
 }
-
-pub(crate) use native::transcribe_full_audio;
 
 fn language_hints(language: Language) -> Value {
     json!(language.audio3_language_hints())

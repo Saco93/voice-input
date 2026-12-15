@@ -11,7 +11,6 @@ categories = ["accessibility", "multimedia::audio"]
 
 [dependencies]
 anyhow = "1.0.102"
-base64 = "0.22.1"
 dirs = "5.0.1"
 libc = "0.2.177"
 jieba-rs = "0.10.3"
