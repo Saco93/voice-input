@@ -1,0 +1,25 @@
+[package]
+name = "voice-input-android"
+version = "0.0.2-beta.2"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "voice_input_android"
+crate-type = ["cdylib", "rlib"]
+
+# This is an independent crate. Shared modules exclude desktop-only code.
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("desktop"))'] }
+
+[dependencies]
+anyhow = "1.0.102"
+jni = "0.21"
+opencc-fmmseg = "=0.8.0"
+rustls = { version = "0.23.37", default-features = false, features = ["std", "ring", "tls12"] }
+serde = { version = "1.0.214", features = ["derive"] }
+serde_json = "1.0.132"
+tungstenite = { version = "0.24.0", features = ["rustls-tls-webpki-roots"] }
+url = "2.5.7"

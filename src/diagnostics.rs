@@ -2,10 +2,9 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 
-use crate::{
-    config::{AsrProvider, Audio3EndpointMode, Audio3Region, Config},
-    state::{Phase, Snapshot},
-};
+use crate::config::{AsrProvider, Audio3EndpointMode, Audio3Region, Config};
+#[cfg(feature = "desktop")]
+use crate::state::{Phase, Snapshot};
 
 pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 5;
 
@@ -757,6 +756,7 @@ impl FailureKind {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Serialize)]
 pub struct SupportPayload {
     pub schema_version: u32,
@@ -765,6 +765,7 @@ pub struct SupportPayload {
     pub session: Option<SessionDiagnostics>,
 }
 
+#[cfg(feature = "desktop")]
 impl SupportPayload {
     pub fn new(config: &Config, snapshot: Option<&Snapshot>) -> Self {
         Self {
@@ -816,6 +817,7 @@ impl SupportPayload {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimeSummary {
     pub available: bool,
@@ -825,6 +827,7 @@ pub struct RuntimeSummary {
     pub updated_at_ms: Option<u128>,
 }
 
+#[cfg(feature = "desktop")]
 impl RuntimeSummary {
     fn from_snapshot(snapshot: Option<&Snapshot>) -> Self {
         match snapshot {
@@ -908,6 +911,7 @@ fn enabled_name(enabled: bool) -> &'static str {
     if enabled { "enabled" } else { "disabled" }
 }
 
+#[cfg(feature = "desktop")]
 fn phase_name(phase: Phase) -> &'static str {
     match phase {
         Phase::Idle => "idle",
@@ -920,7 +924,7 @@ fn phase_name(phase: Phase) -> &'static str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod tests {
     use serde_json::json;
 

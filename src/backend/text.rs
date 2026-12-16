@@ -1,8 +1,53 @@
+#[cfg(feature = "desktop")]
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(feature = "desktop")]
 use std::process::Command;
 
-use anyhow::{Context, Result};
-
 use crate::config::Language;
+
+/// Local formatting shared by Message dictation and desktop text cleanup.
+pub fn normalize_transcript(text: &str, chat: bool) -> String {
+    let mut collapsed = String::with_capacity(text.len());
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end();
+        let trimmed_start = line.trim_start();
+        if trimmed_start.is_empty() {
+            continue;
+        }
+
+        let is_unordered_list = trimmed_start
+            .strip_prefix(['-', '*', '+'])
+            .is_some_and(|rest| rest.starts_with([' ', '\t']));
+        let digit_count = trimmed_start.bytes().take_while(u8::is_ascii_digit).count();
+        let is_ordered_list = digit_count > 0
+            && trimmed_start[digit_count..]
+                .strip_prefix(['.', ')'])
+                .is_some_and(|rest| rest.starts_with([' ', '\t']));
+        let is_list_line = is_unordered_list || is_ordered_list;
+
+        if !collapsed.is_empty() {
+            collapsed.push('\n');
+        }
+        if is_list_line {
+            collapsed.push_str(line);
+        } else {
+            collapsed.push_str(trimmed_start);
+        }
+    }
+
+    if !chat {
+        return collapsed;
+    }
+    if let Some(without_period) = collapsed.strip_suffix('。') {
+        return without_period.trim_end().to_string();
+    }
+    if collapsed.ends_with('.') && !collapsed.ends_with("..") {
+        return collapsed[..collapsed.len() - 1].trim_end().to_string();
+    }
+    collapsed
+}
 
 pub fn extract_transcript(stdout: &str) -> String {
     let cleaned = strip_ansi(stdout);
@@ -28,6 +73,7 @@ pub fn extract_transcript(stdout: &str) -> String {
     candidates.pop().unwrap_or_default()
 }
 
+#[cfg(feature = "desktop")]
 pub fn apply_script_conversion(language: Language, transcript: &str) -> Result<String> {
     let Some(profile) = language.opencc_profile() else {
         return Ok(transcript.to_string());
@@ -59,6 +105,19 @@ pub fn apply_script_conversion(language: Language, transcript: &str) -> Result<S
     } else {
         Ok(converted)
     }
+}
+
+/// Mobile conversion uses embedded dictionaries, never a command or a data file.
+#[cfg(not(feature = "desktop"))]
+pub fn apply_script_conversion(language: Language, transcript: &str) -> Result<String> {
+    use std::sync::OnceLock;
+    static CONVERTER: OnceLock<opencc_fmmseg::OpenCC> = OnceLock::new();
+    let Some(profile) = language.opencc_profile() else {
+        return Ok(transcript.to_owned());
+    };
+    Ok(CONVERTER
+        .get_or_init(opencc_fmmseg::OpenCC::new)
+        .convert(transcript, profile, false))
 }
 
 fn transcript_from_line(line: &str) -> Option<String> {

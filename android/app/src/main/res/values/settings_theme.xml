@@ -1,0 +1,16 @@
+<resources>
+    <style name="SettingsBase" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+    <style name="VoiceSettings" parent="SettingsBase">
+        <item name="android:windowBackground">@color/settings_surface</item>
+        <item name="android:statusBarColor">@color/settings_surface</item>
+        <item name="android:navigationBarColor">@color/settings_surface</item>
+        <item name="android:colorAccent">@color/keyboard_primary</item>
+        <item name="android:colorControlActivated">@color/keyboard_primary</item>
+        <item name="android:colorControlNormal">@color/keyboard_muted</item>
+        <item name="android:textColorPrimary">@color/keyboard_on_surface</item>
+        <item name="android:textColorSecondary">@color/keyboard_muted</item>
+    </style>
+</resources>

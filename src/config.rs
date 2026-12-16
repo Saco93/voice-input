@@ -1,16 +1,24 @@
 use std::{
     collections::{BTreeMap, HashSet},
     error::Error,
-    fmt, fs,
+    fmt,
+};
+
+#[cfg(feature = "desktop")]
+use anyhow::Context;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+#[cfg(feature = "desktop")]
+use std::{
+    fs,
     io::Write,
     path::{Path, PathBuf},
 };
-
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+#[cfg(feature = "desktop")]
 use tempfile::NamedTempFile;
 use url::{Host, Url};
 
+#[cfg(feature = "desktop")]
 use crate::paths;
 
 pub const MIN_AGENT_CONTEXT_CHARS: usize = 500;
@@ -248,19 +256,23 @@ impl Default for RawAlibabaAudio3Config {
     }
 }
 
+/// Upgrade the shipped 3.0 IDs without overwriting custom Message deployments.
+pub(crate) fn message_model(model: String) -> String {
+    match model.trim() {
+        "qwen-audio-3.0-asr-flash-streaming" | "qwen-audio-3.0-asr-flash" => {
+            AUDIO3_MESSAGE_MODEL.into()
+        }
+        _ => model,
+    }
+}
+
 impl<'de> Deserialize<'de> for AlibabaAudio3Config {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let raw = RawAlibabaAudio3Config::deserialize(deserializer)?;
-        // Upgrade the shipped 3.0 IDs without overwriting custom Message deployments.
-        let model = match raw.model.trim() {
-            "qwen-audio-3.0-asr-flash-streaming" | "qwen-audio-3.0-asr-flash" => {
-                AUDIO3_MESSAGE_MODEL.into()
-            }
-            _ => raw.model,
-        };
+        let model = message_model(raw.model);
         let (endpoint_mode, region) = match raw.endpoint_mode {
             Some(mode) => (mode, raw.region.unwrap_or_default()),
             None if raw.endpoint == AUDIO3_BEIJING_STREAMING_ENDPOINT
@@ -546,12 +558,14 @@ struct RawOutputConfig {
     xwayland_paste_keys: Option<String>,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone)]
 pub struct LoadedConfig {
     pub config: Config,
     pub revision: String,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone)]
 pub struct ConfigStore {
     path: PathBuf,
@@ -695,10 +709,12 @@ impl Default for HudConfig {
 }
 
 impl Config {
+    #[cfg(feature = "desktop")]
     pub fn load() -> Result<Self> {
         Ok(ConfigStore::new(paths::config_path()?).load()?.config)
     }
 
+    #[cfg(feature = "desktop")]
     pub fn save(&self) -> Result<PathBuf> {
         let store = ConfigStore::new(paths::config_path()?);
         store.save(self, None)?;
@@ -1022,6 +1038,7 @@ impl Config {
         }
     }
 
+    #[cfg(feature = "desktop")]
     pub fn state_path(&self) -> Result<Option<PathBuf>> {
         match self.state_file.as_str() {
             "disabled" => Ok(None),
@@ -1122,6 +1139,7 @@ impl Config {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl ConfigStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -1203,8 +1221,10 @@ impl ConfigStore {
     }
 }
 
+#[cfg(feature = "desktop")]
 struct ConfigLock(fs::File);
 
+#[cfg(feature = "desktop")]
 impl ConfigLock {
     fn acquire(config_path: &Path) -> Result<Self> {
         use std::fs::OpenOptions;
@@ -1236,6 +1256,7 @@ impl ConfigLock {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl Drop for ConfigLock {
     fn drop(&mut self) {
         #[cfg(unix)]
@@ -1400,6 +1421,7 @@ where
     }
 }
 
+#[cfg(feature = "desktop")]
 fn make_private_directory(path: &Path) -> Result<()> {
     fs::create_dir_all(path).with_context(|| format!("failed to create {}", path.display()))?;
     #[cfg(unix)]
@@ -1411,6 +1433,7 @@ fn make_private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 fn set_private_file(file: &fs::File) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1421,6 +1444,7 @@ fn set_private_file(file: &fs::File) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 fn set_private_path(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1496,7 +1520,7 @@ impl Language {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod tests {
     use std::fs;
     #[cfg(unix)]

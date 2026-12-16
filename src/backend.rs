@@ -1,9 +1,12 @@
+#[cfg(feature = "desktop")]
+#[path = "backend/local_cli.rs"]
 mod local_cli;
-mod qwen_audio3;
+#[path = "backend/qwen_audio3/mod.rs"]
+pub(crate) mod qwen_audio3;
+#[path = "backend/text.rs"]
 mod text;
 
 use std::{
-    path::Path,
     sync::{
         Arc,
         atomic::AtomicBool,
@@ -16,12 +19,19 @@ use std::{
 use anyhow::Result;
 
 use crate::{
-    agent_context::AgentTerminologyCapture,
-    config::{AsrProvider, Config},
+    config::Config,
     diagnostics::{FailureKind, ProviderErrorCode},
 };
 
-pub use text::apply_script_conversion;
+#[cfg(feature = "desktop")]
+use crate::{agent_context::AgentTerminologyCapture, config::AsrProvider};
+#[cfg(feature = "desktop")]
+use std::path::Path;
+
+pub struct Audio3SessionContext {
+    pub messages: Vec<serde_json::Value>,
+}
+pub use text::{apply_script_conversion, normalize_transcript};
 
 #[derive(Debug, Clone, Copy)]
 pub struct AudioSpec {
@@ -30,6 +40,7 @@ pub struct AudioSpec {
 
 pub struct AsrSessionOptions {
     pub audio: AudioSpec,
+    #[cfg(feature = "desktop")]
     pub agent_terminology: Option<AgentTerminologyCapture>,
 }
 
@@ -126,6 +137,7 @@ pub trait AsrBackend: Send + Sync {
     ) -> Result<AsrSessionHandle>;
 }
 
+#[cfg(feature = "desktop")]
 pub fn build(config: &Config) -> Box<dyn AsrBackend> {
     match config.asr.provider {
         AsrProvider::LocalCli => Box::new(local_cli::LocalCliBackend::new()),
@@ -133,6 +145,7 @@ pub fn build(config: &Config) -> Box<dyn AsrBackend> {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub fn transcribe(config: &Config, wav_path: &Path) -> Result<String> {
     anyhow::ensure!(
         config.asr.provider == AsrProvider::LocalCli,
@@ -141,6 +154,7 @@ pub fn transcribe(config: &Config, wav_path: &Path) -> Result<String> {
     local_cli::transcribe_file(config, wav_path)
 }
 
+#[cfg(feature = "desktop")]
 pub fn is_empty_transcript_error(error: &anyhow::Error) -> bool {
     error
         .chain()

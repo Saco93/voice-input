@@ -89,9 +89,7 @@ pub struct SelectedTerminology {
     pub char_count: usize,
 }
 
-pub struct Audio3SessionContext {
-    pub messages: Vec<Value>,
-}
+pub use crate::backend::Audio3SessionContext;
 
 impl AgentTerminologySnapshot {
     pub fn select_for_refinement(&self) -> SelectedTerminology {

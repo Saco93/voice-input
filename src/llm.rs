@@ -349,46 +349,8 @@ fn refine_once(
     Ok(refined)
 }
 
-pub(crate) fn normalize_refined_output(category: RefinementCategory, refined: &str) -> String {
-    let mut collapsed = String::with_capacity(refined.len());
-
-    for raw_line in refined.lines() {
-        let line = raw_line.trim_end();
-        let trimmed_start = line.trim_start();
-        if trimmed_start.is_empty() {
-            continue;
-        }
-
-        let is_unordered_list = trimmed_start
-            .strip_prefix(['-', '*', '+'])
-            .is_some_and(|rest| rest.starts_with([' ', '\t']));
-        let digit_count = trimmed_start.bytes().take_while(u8::is_ascii_digit).count();
-        let is_ordered_list = digit_count > 0
-            && trimmed_start[digit_count..]
-                .strip_prefix(['.', ')'])
-                .is_some_and(|rest| rest.starts_with([' ', '\t']));
-        let is_list_line = is_unordered_list || is_ordered_list;
-
-        if !collapsed.is_empty() {
-            collapsed.push('\n');
-        }
-        if is_list_line {
-            collapsed.push_str(line);
-        } else {
-            collapsed.push_str(trimmed_start);
-        }
-    }
-
-    if category != RefinementCategory::WeChat {
-        return collapsed;
-    }
-    if let Some(without_period) = collapsed.strip_suffix('。') {
-        return without_period.trim_end().to_string();
-    }
-    if collapsed.ends_with('.') && !collapsed.ends_with("..") {
-        return collapsed[..collapsed.len() - 1].trim_end().to_string();
-    }
-    collapsed
+fn normalize_refined_output(category: RefinementCategory, refined: &str) -> String {
+    crate::backend::normalize_transcript(refined, category == RefinementCategory::WeChat)
 }
 
 fn validate_refined_output(

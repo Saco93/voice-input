@@ -1,0 +1,12 @@
+<resources>
+    <color name="keyboard_surface">#25292E</color>
+    <color name="keyboard_on_surface">#E2E6EC</color>
+    <color name="keyboard_muted">#C1C7CF</color>
+    <color name="keyboard_key">#45494F</color>
+    <color name="settings_surface">#111418</color>
+    <color name="settings_container">#30353B</color>
+    <color name="keyboard_primary">#8DCDFF</color>
+    <color name="keyboard_on_primary">#00344F</color>
+    <color name="keyboard_tonal">#004C6F</color>
+    <color name="keyboard_on_tonal">#C9E6FF</color>
+</resources>

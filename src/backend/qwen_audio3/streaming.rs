@@ -28,7 +28,7 @@ use tungstenite::{
 };
 
 use crate::{
-    agent_context::{AgentTerminologyCapture, Audio3SessionContext},
+    backend::Audio3SessionContext,
     backend::{
         ASR_CONTROL_QUEUE_CAPACITY, AsrControl, AsrEvent, AsrSessionHandle, AsrSessionOptions,
         AudioSpec, TimestampDiagnosticsDelta,
@@ -39,6 +39,9 @@ use crate::{
     },
     diagnostics::{FailureKind, ProviderErrorCode},
 };
+
+#[cfg(feature = "desktop")]
+use crate::agent_context::AgentTerminologyCapture;
 
 type Audio3Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 type HandshakeResponse = tungstenite::http::Response<Option<Vec<u8>>>;
@@ -115,6 +118,7 @@ pub(super) fn spawn_session(
         run_session(
             config,
             options.audio,
+            #[cfg(feature = "desktop")]
             options.agent_terminology,
             control_rx,
             worker_abort_flag,
@@ -133,7 +137,7 @@ pub(super) fn spawn_session(
 fn run_session(
     config: Config,
     spec: AudioSpec,
-    agent_terminology: Option<AgentTerminologyCapture>,
+    #[cfg(feature = "desktop")] agent_terminology: Option<AgentTerminologyCapture>,
     control_rx: mpsc::Receiver<AsrControl>,
     abort_flag: Arc<AtomicBool>,
     event_tx: mpsc::Sender<AsrEvent>,
@@ -143,10 +147,19 @@ fn run_session(
         bail!("Qwen-Audio-3 ASR requires an API key");
     }
 
-    let context_wait_budget = Duration::from_millis(config.asr.connect_timeout_ms.min(5_000));
-    let session_context = agent_terminology
-        .and_then(|capture| capture.wait_with_abort(&abort_flag, context_wait_budget))
-        .and_then(|snapshot| snapshot.select_for_audio3());
+    #[cfg(feature = "desktop")]
+    let session_context = {
+        let context_wait_budget = Duration::from_millis(config.asr.connect_timeout_ms.min(5_000));
+        agent_terminology
+            .and_then(|capture| capture.wait_with_abort(&abort_flag, context_wait_budget))
+            .and_then(|snapshot| snapshot.select_for_audio3())
+    };
+    #[cfg(not(feature = "desktop"))]
+    let session_context: Option<Audio3SessionContext> = None;
+
+    if abort_flag.load(Ordering::SeqCst) {
+        return Ok(());
+    }
 
     run_reconnect_driver(
         &config,
@@ -2062,8 +2075,8 @@ mod tests {
     };
 
     use crate::{
-        agent_context::Audio3SessionContext,
         backend::AsrEvent,
+        backend::Audio3SessionContext,
         config::{
             AUDIO3_MESSAGE_MODEL, AlibabaAudio3Config, Audio3EndpointMode, Audio3RecognitionPreset,
             Audio3Region, Audio3VocabularyTerm, EffectiveAudio3RecognitionControls, Language,

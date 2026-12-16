@@ -602,7 +602,7 @@ fn normalize_message_text(
     category: RefinementCategory,
     reference: Option<&agent_context::AgentTerminologySnapshot>,
 ) -> String {
-    let mut formatted = llm::normalize_refined_output(category, text);
+    let mut formatted = backend::normalize_transcript(text, category == RefinementCategory::WeChat);
     if formatted.is_empty() {
         formatted = text.to_owned();
     }

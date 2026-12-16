@@ -1,0 +1,12 @@
+<resources>
+    <color name="keyboard_surface">@android:color/system_surface_container_high_dark</color>
+    <color name="keyboard_on_surface">@android:color/system_on_surface_dark</color>
+    <color name="keyboard_muted">@android:color/system_on_surface_variant_dark</color>
+    <color name="keyboard_key">@android:color/system_neutral1_700</color>
+    <color name="settings_surface">@android:color/system_surface_dark</color>
+    <color name="settings_container">@android:color/system_surface_container_highest_dark</color>
+    <color name="keyboard_primary">@android:color/system_primary_dark</color>
+    <color name="keyboard_on_primary">@android:color/system_on_primary_dark</color>
+    <color name="keyboard_tonal">@android:color/system_secondary_container_dark</color>
+    <color name="keyboard_on_tonal">@android:color/system_on_secondary_container_dark</color>
+</resources>

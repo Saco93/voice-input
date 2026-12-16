@@ -11,6 +11,8 @@
 
 Voice Input 是一个常驻听写服务，使用 Qwen Message 实时转写并内置文本整理，在原生动态 HUD 上显示结果，还可使用听写开始时聚焦的 Pi 或 Codex 会话中的术语。独立 Local CLI 识别仍可使用，并可选用 LLM 整理。
 
+Android 版使用系统输入法面板进行听写。构建 APK、安装和配置模型的方法见 [Android 使用说明](android/README.md)。
+
 ## 实现原理
 
 ### Qwen Message

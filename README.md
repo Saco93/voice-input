@@ -11,6 +11,8 @@
 
 Voice Input is a resident dictation service using Qwen Message for live transcription and built-in cleanup, with a native animated HUD and optional terminology from the Pi or Codex session focused when dictation starts. Standalone Local CLI recognition remains available with optional LLM refinement.
 
+For the Android input method, see the [Android build and setup guide](android/README.md).
+
 ## How it works
 
 ### Qwen Message

@@ -9,6 +9,15 @@ readme = "README.md"
 keywords = ["dictation", "speech-to-text", "wayland", "omarchy"]
 categories = ["accessibility", "multimedia::audio"]
 
+[features]
+default = ["desktop"]
+desktop = []
+
+[[bin]]
+name = "voice-input"
+path = "src/main.rs"
+required-features = ["desktop"]
+
 [dependencies]
 anyhow = "1.0.102"
 dirs = "5.0.1"
